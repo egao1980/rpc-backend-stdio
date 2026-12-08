@@ -91,3 +91,23 @@ may still call the peer. `:serial` and `:reader` are in order already.
 (make-stdio-rpc-transport :input in :output out :dispatch :concurrent
                           :on-request #'handle :barrier-methods '("initialize"))
 ```
+
+### Starting a client on purpose (0.5.0)
+
+`(start-stdio-rpc-transport tx)` launches a `:command` child now (a bad
+command fails here, and `stdio-rpc-transport-process` has its pid before the
+first request) and starts the reader thread. `:start-reader nil` on
+`make-stdio-rpc-transport` / `make-stdio-rpc-pair` keeps the constructor from
+starting the reader, so a subclass can finish its setup before the first
+incoming message is handled.
+
+```lisp
+(let ((tx (make-stdio-rpc-transport :command '("my-agent") :on-request #'handle
+                                    :start-reader nil)))
+  (setf *agent* tx)
+  (start-stdio-rpc-transport tx))
+```
+
+Close a client with `close-stdio-rpc-transport` (or let the peer close
+first). Closing its input stream yourself while the reader is blocked on it
+hangs on Windows (#10).
