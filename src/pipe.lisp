@@ -203,9 +203,10 @@ never interleaved with another writer's, even while it waits for space."
             (make-instance '%pipe-output :pipe pipe))))
 
 (defun make-stdio-rpc-pair (&key on-notification on-request (dispatch :reader)
-                              (class 'stdio-rpc-transport))
+                              (class 'stdio-rpc-transport) (start-reader t))
   "→ (values server client) over two in-memory pipes (see the header). CLASS
-(0.3.2): the class of both transports."
+(0.3.2): the class of both transports. START-READER (0.5.0): the client's, as
+MAKE-STDIO-RPC-TRANSPORT takes it."
   (multiple-value-bind (server-in client-out) (make-stdio-pipe)
     (multiple-value-bind (client-in server-out) (make-stdio-pipe)
       (values (make-stdio-rpc-transport :input server-in :output server-out :class class)
@@ -213,4 +214,5 @@ never interleaved with another writer's, even while it waits for space."
                                         :on-notification on-notification
                                         :on-request on-request
                                         :dispatch dispatch
-                                        :class class)))))
+                                        :class class
+                                        :start-reader start-reader)))))

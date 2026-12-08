@@ -24,4 +24,6 @@
            ;; 0.3.2
            #:stdio-rpc-peer-closed
            ;; 0.4.1
-           #:stdio-rpc-transport-barrier-methods))
+           #:stdio-rpc-transport-barrier-methods
+           ;; 0.5.0
+           #:start-stdio-rpc-transport))

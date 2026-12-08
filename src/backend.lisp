@@ -170,6 +170,29 @@
 ;;; a time in arrival order already: there the option changes nothing. Held
 ;;; messages count as queued: WAIT-CLOSED waits for them, CLOSE-STDIO-RPC-
 ;;; TRANSPORT drops them. STDIO-RPC-TRANSPORT-BARRIER-METHODS reads the list.
+;;;
+;;; 0.5.0: starting a client on purpose (#9, #16).
+;;; START-STDIO-RPC-TRANSPORT TRANSPORT → TRANSPORT: launches the :COMMAND child
+;;; now when it has not been launched (a bad command signals here, from
+;;; PROCESS-PROTOCOL:LAUNCH, before any request; STDIO-RPC-TRANSPORT-PROCESS
+;;; then has the handle and its pid), and starts the reader thread (and the
+;;; dispatcher) unless it runs. Idempotent. A closed transport: a :COMMAND one
+;;; signals STDIO-RPC-PEER-CLOSED, any other starts nothing. It makes the
+;;; transport a client: RPC-SERVE refuses it afterwards.
+;;; MAKE-STDIO-RPC-TRANSPORT and MAKE-STDIO-RPC-PAIR take :START-READER
+;;; (default T, the 0.4.1 behaviour). NIL: the constructor starts nothing, even
+;;; with ON-NOTIFICATION / ON-REQUEST, so a caller (a subclass's setup) can
+;;; store the transport before any incoming message is handled; it then calls
+;;; START-STDIO-RPC-TRANSPORT (or the first RPC-CALL starts the reader, as
+;;; before). Messages the peer sends meanwhile wait in the pipe.
+;;;
+;;; Closing (#10). Close a client with CLOSE-STDIO-RPC-TRANSPORT, or let the
+;;; peer close its end first. Closing the client's input stream directly while
+;;; the reader thread is blocked reading it and the peer's write end is still
+;;; open is not supported: on Windows CloseHandle waits for the pending read,
+;;; which never ends (the caller hangs); elsewhere the close returns and the
+;;; reader thread is left blocked. CLOSE-STDIO-RPC-TRANSPORT bounds every such
+;;; wait (0.3.1).
 
 (defclass stdio-rpc-transport (rpc-protocol:rpc-transport)
   ((input :initarg :input :initform nil :accessor transport-input)
@@ -275,7 +298,8 @@ holds the pipe. The stream was closed without waiting for EOF.")
 (defun make-stdio-rpc-transport (&key input output command (error-output :interactive)
                                       env (env-mode :merge) directory
                                       on-notification on-request (dispatch :reader)
-                                      barrier-methods (class 'stdio-rpc-transport))
+                                      barrier-methods (class 'stdio-rpc-transport)
+                                      (start-reader t))
   "A transport on INPUT / OUTPUT (default *STANDARD-INPUT* / *STANDARD-OUTPUT*
 when used), or on the pipes of COMMAND launched on first use. ON-NOTIFICATION
 or ON-REQUEST make it a client whose reader thread starts at once. DISPATCH
@@ -284,7 +308,8 @@ or ON-REQUEST make it a client whose reader thread starts at once. DISPATCH
 or a subclass of it. ENV, ENV-MODE and DIRECTORY (0.4.0): the :COMMAND child's
 environment and working directory, as PROCESS-PROTOCOL:LAUNCH takes them.
 BARRIER-METHODS (0.4.1): method names whose requests are barriers under
-:CONCURRENT (see the header)."
+:CONCURRENT (see the header). START-READER (0.5.0) NIL: start nothing here;
+see START-STDIO-RPC-TRANSPORT."
   (check-type dispatch (member :reader :serial :concurrent))
   (check-type env-mode (member :merge :replace))
   (check-type class (satisfies %transport-class-p) "STDIO-RPC-TRANSPORT or a subclass (a name or a class)")
@@ -299,9 +324,15 @@ BARRIER-METHODS (0.4.1): method names whose requests are barriers under
                                   :on-notification on-notification :on-request on-request)))
     ;; With :COMMAND the child is launched on first use, and the reader
     ;; starts right after the launch (%ENSURE-IO).
-    (when (and (%has-handler-p transport) (null command))
+    (when (and start-reader (%has-handler-p transport) (null command))
       (multiple-value-call #'%ensure-reader transport (%ensure-io transport)))
     transport))
+
+(defun start-stdio-rpc-transport (transport)
+  "Launch the :COMMAND child now and start the reader (0.5.0, #9 #16). See
+the header. → TRANSPORT."
+  (check-type transport stdio-rpc-transport)
+  (multiple-value-call #'%ensure-reader transport (%ensure-io transport)))
 
 (defun use-stdio-rpc-transport (&rest args &key &allow-other-keys)
   (setf rpc-protocol:*rpc-transport*
