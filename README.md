@@ -133,3 +133,10 @@ every handler finished.
 In every mode, a handler that exhausts the stack or heap (a
 `storage-condition`) is answered with -32603, like an `error`; the process
 goes on.
+
+### 0.6.1
+
+- Input that ends while a barrier request still runs: what it held (a
+  notification, a request) is still dispatched, and `rpc-serve` /
+  `stdio-rpc-transport-wait-closed` return after it (#24). Before, the held
+  notification was lost and `rpc-serve` never returned.
