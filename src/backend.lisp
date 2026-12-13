@@ -252,7 +252,13 @@ answered or CLOSED becomes true; RPC-CALL waits on it.")
    (barrier-active :initform nil :accessor transport-barrier-active
                    :documentation "True from a barrier request's dispatch until its answer was written.")
    (held :initform nil :accessor transport-held
-         :documentation "(kind . message) pairs read while a barrier ran, oldest first.")))
+         :documentation "(kind . message) pairs read while a barrier ran, oldest first.")
+   ;; 0.6.0 (#22; set while RPC-SERVE runs with :SERIAL or :CONCURRENT)
+   (serve-handler :initform nil :accessor transport-serve-handler
+                  :documentation "RPC-SERVE's HANDLER while a dispatched serve runs, else NIL.")
+   (serve-bindings :initform nil :accessor transport-serve-bindings
+                   :documentation "(symbols . values): the serving thread's standard streams, bound
+around each handler run off that thread.")))
 
 (defvar *stdio-rpc-request-id* nil
   "The id of the request whose handler runs in this thread, NIL otherwise.")
@@ -424,8 +430,10 @@ else JSON null (:NULL; NIL would encode as false, #17)."
 
 (defun %answer (handler msg)
   "Call HANDLER on the request or notification MSG. → the wire answer, or NIL
-for a notification. RPC-ERROR → its code, message and data; any other ERROR
-→ -32603 with the condition's text (the header's answer table)."
+for a notification. RPC-ERROR → its code, message and data; any other
+SERIOUS-CONDITION (an ERROR, or 0.6.0 a STORAGE-CONDITION such as stack or
+heap exhaustion) → -32603 with the condition's text (the header's answer
+table)."
   (multiple-value-bind (id has-id) (gethash "id" msg)
     (flet ((fail (code text &optional data)
              (and has-id
@@ -438,8 +446,10 @@ for a notification. RPC-ERROR → its code, message and data; any other ERROR
           (fail (rpc-protocol:rpc-error-code c)
                 (or (rpc-protocol:rpc-error-message c) "rpc error")
                 (rpc-protocol:rpc-error-data c)))
-        (error (c)
-          (fail rpc-protocol:+internal-error+ (princ-to-string c)))))))
+        (serious-condition (c)
+          (fail rpc-protocol:+internal-error+
+                (or (ignore-errors (princ-to-string c))
+                    (string (type-of c)))))))))
 
 (defun %serve-one (handler msg)
   "One object (or batch element) on the server. → a wire string or NIL."
@@ -504,23 +514,32 @@ and every later call signals \"peer closed\"."
   (error 'rpc-protocol:rpc-method-not-found))
 
 (defun %handle-incoming (transport output kind msg)
-  "Run the handler for the incoming notification or request MSG (KIND), in
-the calling thread, and write a request's answer."
-  (ecase kind
-    (:notification
-     (let ((handler (stdio-rpc-transport-on-notification transport)))
-       (when handler
-         ;; The header: an error in the handler is dropped, reading goes on.
-         (handler-case (funcall handler (gethash "method" msg) (gethash "params" msg))
-           (error () nil)))))
-    (:request
-     (let ((wire (%answer (or (stdio-rpc-transport-on-request transport)
-                              #'%no-request-handler)
-                          msg)))
-       (when wire
-         ;; A peer that went away cannot be answered; the answer is dropped.
-         (handler-case (%write-json-line output wire transport)
-           (error () nil)))))))
+  "Run the handler for the incoming notification, request or (0.6.0, a
+server) batch MSG (KIND), in the calling thread, and write a request's or a
+batch's answer. A serving transport's RPC-SERVE handler comes first."
+  (let ((serve-handler (transport-serve-handler transport))
+        (bindings (transport-serve-bindings transport)))
+    (progv (car bindings) (cdr bindings)
+      (ecase kind
+        (:notification
+         (let ((handler (or serve-handler (stdio-rpc-transport-on-notification transport))))
+           (when handler
+             ;; The header: an error in the handler is dropped, reading goes on.
+             (handler-case (let ((*stdio-rpc-request-id* nil))
+                             (funcall handler (gethash "method" msg) (gethash "params" msg)))
+               (serious-condition () nil)))))
+        (:request
+         (let ((wire (%answer (or serve-handler
+                                  (stdio-rpc-transport-on-request transport)
+                                  #'%no-request-handler)
+                              msg)))
+           (when wire
+             (%write-answer transport output wire))))
+        (:batch
+         ;; 0.6.0: a server's batch is answered as one line, as the :READER loop does.
+         (let ((answers (remove nil (map 'list (lambda (e) (%serve-one serve-handler e)) msg))))
+           (when answers
+             (%write-answer transport output (format nil "[~{~a~^,~}]" answers)))))))))
 
 ;;; 0.3.0: dispatch off the reader thread.
 
@@ -572,13 +591,14 @@ counts as ACTIVE until %DONE."
           while item
           do (unwind-protect
                   (handler-case (%handle-incoming transport output (car item) (cdr item))
-                    (error () nil))
+                    (serious-condition () nil))
                (%done transport)))))
 
-(defun %spawn-request-locked (transport output msg &optional barrier)
-  ":CONCURRENT, STATE-LOCK held: run the request MSG on a thread of its own.
-BARRIER (0.4.1): MSG is a barrier request; the messages read from now on are
-held until its answer was written, then its worker releases them."
+(defun %spawn-request-locked (transport output kind msg &optional barrier)
+  ":CONCURRENT, STATE-LOCK held: run the request (or 0.6.0 server batch) MSG
+on a thread of its own. BARRIER (0.4.1): MSG is a barrier request; the
+messages read from now on are held until its answer was written, then its
+worker releases them."
   (unless (transport-closed-by-user transport)
     (incf (transport-active transport))
     (when barrier
@@ -591,8 +611,8 @@ held until its answer was written, then its worker releases them."
              (lambda ()
                (unwind-protect
                     (catch '%stop-worker
-                      (handler-case (%handle-incoming transport output :request msg)
-                        (error () nil)))
+                      (handler-case (%handle-incoming transport output kind msg)
+                        (serious-condition () nil)))
                  ;; The answer is written (or could not be): what came after
                  ;; the barrier goes now, before this worker counts as done.
                  (when barrier
@@ -611,14 +631,16 @@ held until its answer was written, then its worker releases them."
        t))
 
 (defun %dispatch-concurrent-locked (transport output kind msg)
-  ":CONCURRENT, STATE-LOCK held: the request MSG to a thread of its own, the
-notification MSG to the dispatcher, or MSG held behind the barrier that runs."
+  ":CONCURRENT, STATE-LOCK held: the request (or server batch) MSG to a thread
+of its own, the notification MSG to the dispatcher, or MSG held behind the
+barrier that runs."
   (cond ((transport-closed-by-user transport) nil)
         ((transport-barrier-active transport)
          (setf (transport-held transport)
                (nconc (transport-held transport) (list (cons kind msg)))))
-        ((eq kind :request)
-         (%spawn-request-locked transport output msg (%barrier-request-p transport kind msg)))
+        ((member kind '(:request :batch))
+         (%spawn-request-locked transport output kind msg
+                                (%barrier-request-p transport kind msg)))
         (t (%enqueue-locked transport kind msg))))
 
 (defun %release-held (transport output)
@@ -634,21 +656,31 @@ first, until one of them is a barrier again (it holds the rest)."
                    (%dispatch-concurrent-locked transport output kind msg))))
     (bt2:condition-broadcast (transport-state-cv transport))))
 
+(defun %serves-p (transport)
+  "True when TRANSPORT answers bad lines: it has ON-REQUEST, or RPC-SERVE runs
+it dispatched (0.6.0)."
+  (or (stdio-rpc-transport-on-request transport)
+      (transport-serve-handler transport)))
+
+(defun %dispatch-off-reader (transport output kind msg)
+  "Hand MSG (KIND) to the thread :DISPATCH names, or run it here (:READER)."
+  (ecase (stdio-rpc-transport-dispatch transport)
+    (:reader (%handle-incoming transport output kind msg))
+    (:serial (%enqueue transport kind msg))
+    (:concurrent (bt2:with-lock-held ((transport-state-lock transport))
+                   (%dispatch-concurrent-locked transport output kind msg)))))
+
 (defun %route-message (transport output msg)
   "Route one decoded object (or batch element) read by the client's reader.
 → the -32600 wire answer when MSG is not a valid envelope and the transport
-serves (has ON-REQUEST), else NIL (0.3.1)."
+serves (has ON-REQUEST, or a dispatched RPC-SERVE runs it), else NIL (0.3.1)."
   (let ((kind (%classify msg)))
     (ecase kind
       (:response (%route-response transport msg) nil)
-      (:invalid (and (stdio-rpc-transport-on-request transport)
+      (:invalid (and (%serves-p transport)
                      (%invalid-request msg)))
       ((:notification :request)
-       (ecase (stdio-rpc-transport-dispatch transport)
-         (:reader (%handle-incoming transport output kind msg))
-         (:serial (%enqueue transport kind msg))
-         (:concurrent (bt2:with-lock-held ((transport-state-lock transport))
-                        (%dispatch-concurrent-locked transport output kind msg))))
+       (%dispatch-off-reader transport output kind msg)
        nil))))
 
 (defun %route-line (transport output line &optional truncated)
@@ -656,7 +688,7 @@ serves (has ON-REQUEST), else NIL (0.3.1)."
 the line was cut short by EOF."
   (when (%blank-line-p line)
     (return-from %route-line nil))
-  (let* ((serves (stdio-rpc-transport-on-request transport))
+  (let* ((serves (%serves-p transport))
          (wire
            (let ((msg (handler-case (rpc-protocol:decode-message line)
                         (error ()
@@ -666,11 +698,16 @@ the line was cut short by EOF."
                               (%write-answer transport output (%parse-error))))))))
              (cond ((hash-table-p msg) (%route-message transport output msg))
                    ((and (vectorp msg) (not (stringp msg)))
-                    (if (zerop (length msg))
-                        (and serves (%invalid-request nil))
-                        (let ((answers (remove nil (map 'list (lambda (e) (%route-message transport output e))
-                                                        msg))))
-                          (and answers (format nil "[~{~a~^,~}]" answers)))))
+                    (cond ((zerop (length msg))
+                           (and serves (%invalid-request nil)))
+                          ;; 0.6.0: a dispatched server answers a batch as one line.
+                          ((transport-serve-handler transport)
+                           (%dispatch-off-reader transport output :batch msg)
+                           nil)
+                          (t
+                           (let ((answers (remove nil (map 'list (lambda (e) (%route-message transport output e))
+                                                           msg))))
+                             (and answers (format nil "[~{~a~^,~}]" answers))))))
                    ;; numbers, strings, true / false / null
                    (t (and serves (%invalid-request nil)))))))
     (when wire
@@ -693,8 +730,8 @@ the answer is dropped."
                (multiple-value-bind (line truncated) (read-line input nil :eof)
                  (when (eq line :eof) (return))
                  (handler-case (%route-line transport output line truncated)
-                   (error () nil))))
-           (error () nil))
+                   (serious-condition () nil))))
+           (serious-condition () nil))
       (%mark-closed transport))))
 
 (defun %ensure-reader (transport input output)
@@ -796,13 +833,71 @@ TIMEOUT seconds pass. → :DONE, :CLOSED or :TIMEOUT."
     (%write-json-line out (rpc-protocol:encode-notification method params) transport)
     t))
 
+;;; 0.6.0: the server loop dispatches (#22). RPC-SERVE takes :DISPATCH,
+;;; default the transport's (MAKE-STDIO-RPC-TRANSPORT :DISPATCH, :READER
+;;; unless given). :READER is the loop above: one line at a time on the
+;;; calling thread. :SERIAL and :CONCURRENT: the calling thread reads and
+;;; routes as a client's reader does, and the handlers run off it with the
+;;; client-mode guarantees: notifications one at a time in arrival order on
+;;; one dispatcher thread; :CONCURRENT runs each request on a thread of its
+;;; own, so a slow request does not hold the others, and a notification
+;;; (a cancel) is handled while a request runs; :BARRIER-METHODS hold what
+;;; was read after a barrier ("initialize") until its answer is out. Answers
+;;; go out whole under the write lock, in any order. A batch is handled as
+;;; one unit and answered as one array line. A handler may RPC-CALL the peer
+;;; (the serving thread routes the response). The handlers see the serving
+;;; thread's standard streams. RPC-SERVE returns at EOF once every handler
+;;; finished.
+;;; In every mode and on both sides, a handler's SERIOUS-CONDITION that is
+;;; not an ERROR (STORAGE-CONDITION: stack or heap exhausted) is answered
+;;; like an ERROR, -32603 with its text (a notification's is dropped), and
+;;; the loop goes on.
+(defparameter *serve-bound-streams*
+  '(*standard-output* *error-output* *trace-output* *standard-input* *debug-io* *query-io*)
+  "Specials whose serving-thread values the handler threads of a dispatched
+RPC-SERVE see (0.6.0), as the :READER loop's handlers do.")
+
+(defun %serve-dispatched (transport handler input output)
+  "RPC-SERVE under :SERIAL or :CONCURRENT (0.6.0, #22): this thread reads and
+routes as a client's reader does; handlers run where :DISPATCH says. Returns
+once the input reached EOF and every handler finished."
+  (bt2:with-lock-held ((transport-state-lock transport))
+    (when (transport-reader transport)
+      (error 'rpc-protocol:rpc-error
+             :message "the transport is a client (its reader thread runs)"
+             :code rpc-protocol:+internal-error+))
+    (setf (transport-serve-handler transport) handler
+          (transport-serve-bindings transport)
+          (cons *serve-bound-streams* (mapcar #'symbol-value *serve-bound-streams*))
+          ;; A handler's RPC-CALL then finds the reader (this thread) and
+          ;; waits for its response; no second reader is started.
+          (transport-reader transport) (bt2:current-thread)
+          (transport-dispatcher transport)
+          (bt2:make-thread (lambda () (%dispatcher-loop transport output))
+                           :name "stdio-rpc dispatcher")))
+  (%reader-loop transport input output)
+  (stdio-rpc-transport-wait-closed transport)
+  (let ((dispatcher (transport-dispatcher transport)))
+    (when dispatcher
+      (%join-reader dispatcher 5)))
+  transport)
+
 (defmethod rpc-protocol:backend-rpc-serve
-    ((transport stdio-rpc-transport) handler &key)
+    ((transport stdio-rpc-transport) handler
+     &key (dispatch (stdio-rpc-transport-dispatch transport)))
+  "See the header. DISPATCH (0.6.0, #22): :READER (the default for a
+transport made without :DISPATCH) answers one line at a time on this thread;
+:SERIAL and :CONCURRENT run the handlers off it (see the header)."
+  (check-type dispatch (member :reader :serial :concurrent))
   (when (transport-reader transport)
     (error 'rpc-protocol:rpc-error
            :message "the transport is a client (its reader thread runs)"
            :code rpc-protocol:+internal-error+))
   (multiple-value-bind (in out) (%ensure-io transport)
+    (unless (eq dispatch :reader)
+      (setf (slot-value transport 'dispatch) dispatch)
+      (return-from rpc-protocol:backend-rpc-serve
+        (%serve-dispatched transport handler in out)))
     (loop
       (multiple-value-bind (line truncated) (read-line in nil :eof)
         (when (eq line :eof) (return))

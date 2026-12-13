@@ -111,3 +111,25 @@ incoming message is handled.
 Close a client with `close-stdio-rpc-transport` (or let the peer close
 first). Closing its input stream yourself while the reader is blocked on it
 hangs on Windows (#10).
+
+### A server that handles requests at once (0.6.0)
+
+`rpc-serve` takes `:dispatch` (default: the transport's, `:reader` unless
+given). `:reader` answers one line at a time, as before. With `:concurrent`
+each request runs on a thread of its own, so a slow one does not hold the
+rest; notifications run one at a time, in order, on one dispatcher thread (a
+cancel is seen while the request runs). `:barrier-methods` holds what was
+read after `initialize` until its answer is out. A batch is answered as one
+line. A handler may `rpc-call` the client. `rpc-serve` returns at EOF once
+every handler finished.
+
+```lisp
+(rpc-protocol:rpc-serve #'handle
+  :transport (make-stdio-rpc-transport :dispatch :concurrent
+                                       :barrier-methods '("initialize")))
+;; or (rpc-protocol:backend-rpc-serve tx #'handle :dispatch :concurrent)
+```
+
+In every mode, a handler that exhausts the stack or heap (a
+`storage-condition`) is answered with -32603, like an `error`; the process
+goes on.
