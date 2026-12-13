@@ -561,8 +561,10 @@ batch's answer. A serving transport's RPC-SERVE handler comes first."
 (defun %take (transport)
   "Wait for the next queued (kind . message). → it, or NIL when the
 dispatcher stops: the transport was closed by the user (the queue is
-dropped), or the input reached EOF and the queue is empty. A taken item
-counts as ACTIVE until %DONE."
+dropped), or the input reached EOF, the queue is empty and no barrier runs
+or holds messages (0.6.1, #24: a barrier that answers after EOF still
+releases what it held to this thread). A taken item counts as ACTIVE until
+%DONE."
   (let ((lock (transport-state-lock transport))
         (cv (transport-state-cv transport)))
     (bt2:with-lock-held (lock)
@@ -574,7 +576,10 @@ counts as ACTIVE until %DONE."
               ((transport-queue transport)
                (incf (transport-active transport))
                (return (pop (transport-queue transport))))
-              ((transport-closed transport) (return nil)))
+              ((and (transport-closed transport)
+                    (not (transport-barrier-active transport))
+                    (null (transport-held transport)))
+               (return nil)))
         (bt2:condition-wait cv lock)))))
 
 (defun %done (transport &optional thread)

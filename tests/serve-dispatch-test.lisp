@@ -208,3 +208,54 @@ SECONDS; → T when opened."
     (let ((answers (%messages-within peer-in 2 20)))
       (ok (eql rpc-protocol:+internal-error+ (%error-code (find 1 answers :key (lambda (m) (gethash "id" m))))))
       (ok (equal "alive" (gethash "result" (find 2 answers :key (lambda (m) (gethash "id" m)))))))))
+
+(defun %slow-init-handler (seen lock)
+  "A handler that takes 0.3 s on \"init\" and records each method in the cons SEEN."
+  (lambda (m p)
+    (declare (ignore p))
+    (when (equal m "init") (sleep 0.3))
+    (bt2:with-lock-held (lock) (push m (car seen)))
+    m))
+
+(deftest serve-eof-during-a-barrier-dispatches-what-it-held
+  ;; 0.6.1 (#24): the input ends while init still runs; the notification and
+  ;; the request held behind it run, and RPC-SERVE returns after them.
+  (let* ((seen (list nil)) (lock (bt2:make-lock))
+         (in (make-string-input-stream
+              (format nil "~{~a~%~}"
+                      (list (rpc-protocol:encode-request "init" nil :id 1)
+                            (rpc-protocol:encode-notification "note" nil)
+                            (rpc-protocol:encode-request "call" nil :id 2)))))
+         (out (make-string-output-stream))
+         (tx (rpc-backend-stdio:make-stdio-rpc-transport
+              :input in :output out :dispatch :concurrent :barrier-methods '("init")))
+         (thread (bt2:make-thread
+                  (lambda () (rpc-protocol:rpc-serve (%slow-init-handler seen lock) :transport tx))
+                  :name "serve-eof-barrier")))
+    (ok (%join thread 5) "rpc-serve returns at EOF")
+    (ok (equal '("call" "init" "note")
+               (sort (copy-list (bt2:with-lock-held (lock) (car seen))) #'string<))
+        "every held message ran")
+    (let ((answers (with-input-from-string (s (get-output-stream-string out))
+                     (loop for line = (read-line s nil) while line
+                           collect (rpc-protocol:decode-message line)))))
+      (ok (equal '(1 2) (%ids answers)) "init answered, then the held request"))))
+
+(deftest client-eof-during-a-barrier-dispatches-what-it-held
+  ;; 0.6.1 (#24): the same on a client's reader.
+  (let* ((seen (list nil)) (lock (bt2:make-lock))
+         (handler (%slow-init-handler seen lock))
+         (in (make-string-input-stream
+              (format nil "~{~a~%~}"
+                      (list (rpc-protocol:encode-request "init" nil :id 1)
+                            (rpc-protocol:encode-notification "note" nil)))))
+         (tx (rpc-backend-stdio:make-stdio-rpc-transport
+              :input in :output (make-string-output-stream)
+              :dispatch :concurrent :barrier-methods '("init")
+              :on-request handler :on-notification handler)))
+    (unwind-protect
+         (progn
+           (ok (rpc-backend-stdio:stdio-rpc-transport-wait-closed tx :timeout 5)
+               "wait-closed returns once the held notification ran")
+           (ok (equal '("note" "init") (bt2:with-lock-held (lock) (car seen)))))
+      (rpc-backend-stdio:close-stdio-rpc-transport tx :force t))))
