@@ -193,6 +193,17 @@
 ;;; which never ends (the caller hangs); elsewhere the close returns and the
 ;;; reader thread is left blocked. CLOSE-STDIO-RPC-TRANSPORT bounds every such
 ;;; wait (0.3.1).
+;;;
+;;; 0.6.2: the handlers' io syntax (#26). Handlers that run on the
+;;; transport's own threads (a client's reader, the dispatcher, :CONCURRENT
+;;; workers, on both sides) see the printer and reader settings (the
+;;; specials WITH-STANDARD-IO-SYNTAX binds: *PACKAGE*, *PRINT-READABLY*,
+;;; *READ-DEFAULT-FLOAT-FORMAT*, …) of the thread that started them:
+;;; RPC-SERVE's caller, or the thread whose RPC-CALL,
+;;; MAKE-STDIO-RPC-TRANSPORT or START-STDIO-RPC-TRANSPORT started a client.
+;;; So every :DISPATCH behaves like a :READER server. Before, a new thread
+;;; ran under the standard io syntax: ~S of a base-string printed #A(…) and
+;;; an unreadable object signalled. A handler's own bindings still win.
 
 (defclass stdio-rpc-transport (rpc-protocol:rpc-transport)
   ((input :initarg :input :initform nil :accessor transport-input)
@@ -257,11 +268,26 @@ answered or CLOSED becomes true; RPC-CALL waits on it.")
    (serve-handler :initform nil :accessor transport-serve-handler
                   :documentation "RPC-SERVE's HANDLER while a dispatched serve runs, else NIL.")
    (serve-bindings :initform nil :accessor transport-serve-bindings
-                   :documentation "(symbols . values): the serving thread's standard streams, bound
-around each handler run off that thread.")))
+                   :documentation "(symbols . values), bound around each handler run: a
+dispatched serve's standard streams and io syntax (0.6.0, 0.6.2), a client's
+io syntax (0.6.2), as the thread that started the transport had them.")))
 
 (defvar *stdio-rpc-request-id* nil
   "The id of the request whose handler runs in this thread, NIL otherwise.")
+
+(defparameter *inherited-io-syntax*
+  '(*package* *print-array* *print-base* *print-case* *print-circle*
+    *print-escape* *print-gensym* *print-length* *print-level* *print-lines*
+    *print-miser-width* *print-pprint-dispatch* *print-pretty* *print-radix*
+    *print-readably* *print-right-margin* *read-base* *read-default-float-format*
+    *read-eval* *read-suppress* *readtable*)
+  "0.6.2 (#26): the specials WITH-STANDARD-IO-SYNTAX binds. The transport's
+handler threads (reader, dispatcher, request workers) see the values they had
+on the thread that started them (see the header).")
+
+(defun %capture-bindings (symbols)
+  "→ (SYMBOLS . their values in this thread), for PROGV."
+  (cons symbols (mapcar #'symbol-value symbols)))
 
 (defun stdio-rpc-transport-process (transport)
   "The launched child's process handle (:COMMAND), or NIL."
@@ -740,9 +766,12 @@ the answer is dropped."
       (%mark-closed transport))))
 
 (defun %ensure-reader (transport input output)
-  "Start the reader thread on INPUT unless it runs or the transport is closed."
+  "Start the reader thread on INPUT unless it runs or the transport is closed.
+The handlers then see this thread's io syntax (0.6.2, #26)."
   (bt2:with-lock-held ((transport-state-lock transport))
     (unless (or (transport-reader transport) (transport-closed transport))
+      (setf (transport-serve-bindings transport)
+            (%capture-bindings *inherited-io-syntax*))
       (unless (eq :reader (stdio-rpc-transport-dispatch transport))
         (setf (transport-dispatcher transport)
               (bt2:make-thread (lambda () (%dispatcher-loop transport output))
@@ -851,8 +880,8 @@ TIMEOUT seconds pass. → :DONE, :CLOSED or :TIMEOUT."
 ;;; go out whole under the write lock, in any order. A batch is handled as
 ;;; one unit and answered as one array line. A handler may RPC-CALL the peer
 ;;; (the serving thread routes the response). The handlers see the serving
-;;; thread's standard streams. RPC-SERVE returns at EOF once every handler
-;;; finished.
+;;; thread's standard streams and (0.6.2) its io syntax. RPC-SERVE returns
+;;; at EOF once every handler finished.
 ;;; In every mode and on both sides, a handler's SERIOUS-CONDITION that is
 ;;; not an ERROR (STORAGE-CONDITION: stack or heap exhausted) is answered
 ;;; like an ERROR, -32603 with its text (a notification's is dropped), and
@@ -873,7 +902,7 @@ once the input reached EOF and every handler finished."
              :code rpc-protocol:+internal-error+))
     (setf (transport-serve-handler transport) handler
           (transport-serve-bindings transport)
-          (cons *serve-bound-streams* (mapcar #'symbol-value *serve-bound-streams*))
+          (%capture-bindings (append *serve-bound-streams* *inherited-io-syntax*))
           ;; A handler's RPC-CALL then finds the reader (this thread) and
           ;; waits for its response; no second reader is started.
           (transport-reader transport) (bt2:current-thread)

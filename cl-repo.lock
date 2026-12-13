@@ -69,4 +69,4 @@
 ;;; the project files this lock was resolved from
 (:inputs
  (("rpc-backend-stdio.asd"
-   "sha256:dd23f4c722c2ba8019c591c43d19e24dd9356fa7069a5603bbf8515cd00e252a")))
+   "sha256:67d7b503bcec2de7298b1e7b66ae48541c00591c784b830d17a0e8d265a0ce82")))
