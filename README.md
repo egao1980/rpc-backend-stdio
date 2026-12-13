@@ -140,3 +140,14 @@ goes on.
   notification, a request) is still dispatched, and `rpc-serve` /
   `stdio-rpc-transport-wait-closed` return after it (#24). Before, the held
   notification was lost and `rpc-serve` never returned.
+
+### 0.6.2
+
+- Handlers on the transport's own threads (`:serial` / `:concurrent`
+  workers and dispatcher, a client's reader) see the printer and reader
+  settings of the thread that started them (`rpc-serve`'s caller, or the
+  thread that started a client): `*print-readably*`, `*package*`,
+  `*read-default-float-format*`, … (#26). Before, they ran under the
+  standard io syntax a new thread gets, so `~S` of a base-string printed
+  `#A((3) BASE-CHAR . "abc")` and an unreadable object signalled. A
+  handler's own bindings still win.
