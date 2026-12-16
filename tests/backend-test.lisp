@@ -60,7 +60,7 @@
         (unwind-protect
              (progn
                (setf thread
-                     (bt:make-thread
+                     (stack-concurrency:make-thread
                       (lambda ()
                         (rpc-protocol:rpc-serve #'%echo :transport server))
                       :name "rpc-stdio-serve"))
@@ -71,7 +71,7 @@
                (ok (rpc-protocol:rpc-notify "echo" "n" :transport client)))
           (ignore-errors (close client-out))
           (when thread
-            (bt:join-thread thread))
+            (stack-concurrency:join-thread thread))
           ;; 0.2.0: the client's reader thread is blocked reading CLIENT-IN.
           ;; Close the server's end first so the reader sees EOF and exits; on
           ;; Windows, closing a pipe under a pending read blocks
@@ -90,13 +90,13 @@
          (out (make-string-output-stream))
          (tx (rpc-backend-stdio:make-stdio-rpc-transport :input in :output out))
          (threads (loop repeat 4
-                        collect (bt2:make-thread
+                        collect (stack-concurrency:make-thread
                                  (lambda ()
                                    (loop repeat 50
                                          do (rpc-protocol:rpc-notify "tick" (make-string 200 :initial-element #\y)
                                                                      :transport tx)))))))
     (rpc-protocol:rpc-serve #'%echo :transport tx)
-    (mapc #'bt2:join-thread threads)
+    (mapc #'stack-concurrency:join-thread threads)
     (let ((lines (with-input-from-string (s (get-output-stream-string out))
                    (loop for line = (read-line s nil) while line collect line))))
       (ok (= (+ n 200) (length lines)))

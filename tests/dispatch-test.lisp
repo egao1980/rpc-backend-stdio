@@ -104,17 +104,17 @@
 ;;; Concurrency.
 
 (deftest concurrent-requests-overlap
-  (let* ((lock (bt2:make-lock)) (inside 0) (peak 0) (n 4))
+  (let* ((lock (stack-concurrency:make-lock)) (inside 0) (peak 0) (n 4))
     (with-raw-peer (client peer-in peer-out
                     :dispatch :concurrent
                     :on-request (lambda (m p)
                                   (declare (ignore m))
-                                  (bt2:with-lock-held (lock)
+                                  (stack-concurrency:with-lock (lock)
                                     (incf inside) (setf peak (max peak inside)))
                                   ;; Every handler waits until all N run at once.
-                                  (%wait-until (lambda () (bt2:with-lock-held (lock) (= peak n)))
+                                  (%wait-until (lambda () (stack-concurrency:with-lock (lock) (= peak n)))
                                                :timeout 5)
-                                  (bt2:with-lock-held (lock) (decf inside))
+                                  (stack-concurrency:with-lock (lock) (decf inside))
                                   (* 10 p)))
       (loop for i below n
             do (%peer-send peer-out (rpc-protocol:encode-request "work" i :id i)))
@@ -126,15 +126,15 @@
             "each answer carries its own id")))))
 
 (deftest serial-requests-one-at-a-time-in-order
-  (let* ((lock (bt2:make-lock)) (inside 0) (peak 0) (order '()))
+  (let* ((lock (stack-concurrency:make-lock)) (inside 0) (peak 0) (order '()))
     (with-raw-peer (client peer-in peer-out
                     :dispatch :serial
                     :on-request (lambda (m p)
                                   (declare (ignore m))
-                                  (bt2:with-lock-held (lock)
+                                  (stack-concurrency:with-lock (lock)
                                     (incf inside) (setf peak (max peak inside)) (push p order))
                                   (sleep 0.05)
-                                  (bt2:with-lock-held (lock) (decf inside))
+                                  (stack-concurrency:with-lock (lock) (decf inside))
                                   p))
       (loop for i below 5
             do (%peer-send peer-out (rpc-protocol:encode-request "work" i :id i)))
@@ -152,7 +152,7 @@
     (let* ((results (make-array 8 :initial-element nil))
            (threads (loop for i below 8
                           collect (let ((i i))
-                                    (bt2:make-thread
+                                    (stack-concurrency:make-thread
                                      (lambda () (setf (aref results i) (%call-outcome "sq" i a))))))))
       (ok (every #'%join threads))
       (ok (equalp #(0 1 4 9 16 25 36 49) results)))))
@@ -161,19 +161,19 @@
 
 (deftest-parametrize notification-order-preserved
     ((dispatch) :ids ("reader" "serial" "concurrent") (:reader) (:serial) (:concurrent))
-  (let* ((lock (bt2:make-lock)) (seen '()))
+  (let* ((lock (stack-concurrency:make-lock)) (seen '()))
     (with-raw-peer (client peer-in peer-out
                     :dispatch dispatch
                     :on-notification (lambda (m p)
                                        (declare (ignore m))
                                        (when (zerop (mod p 7)) (sleep 0.01))
-                                       (bt2:with-lock-held (lock) (push p seen)))
+                                       (stack-concurrency:with-lock (lock) (push p seen)))
                     :on-request (lambda (m p) (declare (ignore m)) (sleep 0.1) p))
       (loop for i below 60
             do (%peer-send peer-out (%notification "session/update" i))
                (when (zerop (mod i 20))
                  (%peer-send peer-out (rpc-protocol:encode-request "slow" i :id i))))
-      (ok (%wait-until (lambda () (bt2:with-lock-held (lock) (= 60 (length seen)))) :timeout 10))
+      (ok (%wait-until (lambda () (stack-concurrency:with-lock (lock) (= 60 (length seen)))) :timeout 10))
       (ok (equal (loop for i below 60 collect i) (reverse seen)) "arrival order, one at a time")
       (ok (= 3 (loop repeat 3 count (read-line peer-in nil nil))) "the requests were answered"))))
 
@@ -200,7 +200,7 @@
     ((dispatch) :ids ("serial" "concurrent") (:serial) (:concurrent))
   (multiple-value-bind (a-in peer-out) (rpc-backend-stdio:make-stdio-pipe)
     (multiple-value-bind (peer-in a-out) (rpc-backend-stdio:make-stdio-pipe)
-      (let* ((lock (bt2:make-lock))
+      (let* ((lock (stack-concurrency:make-lock))
              (callback-outcome nil) (handler-threads '()) (ran '())
              (client nil))
         (setf client
@@ -208,8 +208,8 @@
                :input a-in :output a-out :dispatch dispatch
                :on-request (lambda (m p)
                              (declare (ignore p))
-                             (bt2:with-lock-held (lock)
-                               (push (bt2:current-thread) handler-threads)
+                             (stack-concurrency:with-lock (lock)
+                               (push (stack-concurrency:current-thread) handler-threads)
                                (push m ran))
                              (cond ((equal m "call-back")
                                     ;; The peer never answers this.
@@ -223,7 +223,7 @@
           (%peer-send peer-out (rpc-protocol:encode-request "busy" nil :id 2)))
         (%peer-send peer-out (rpc-protocol:encode-request "queued" nil :id 3))
         (ok (read-line peer-in) "the handler's call back reached the peer")
-        (ok (%wait-until (lambda () (bt2:with-lock-held (lock)
+        (ok (%wait-until (lambda () (stack-concurrency:with-lock (lock)
                                       (>= (length ran) (if (eq dispatch :concurrent) 3 1))))
                          :timeout 5))
         (let ((start (get-internal-real-time)))
@@ -233,7 +233,7 @@
             "the handler's pending call signalled RPC-ERROR")
         (ok (and (typep callback-outcome 'rpc-protocol:rpc-error)
                  (search "peer closed" (princ-to-string callback-outcome))))
-        (ok (notany #'bt2:thread-alive-p (bt2:with-lock-held (lock) handler-threads))
+        (ok (notany #'stack-concurrency:thread-alive-p (stack-concurrency:with-lock (lock) handler-threads))
             "every handler thread ended")
         (when (eq dispatch :serial)
           (ok (equal '("call-back") ran) "a queued request that had not started is dropped"))
@@ -244,12 +244,12 @@
 (deftest-parametrize peer-eof-drains-the-queue
     ((dispatch) :ids ("serial" "concurrent") (:serial) (:concurrent))
   ;; Messages read before the peer's EOF are still handled.
-  (let* ((lock (bt2:make-lock)) (seen '()))
+  (let* ((lock (stack-concurrency:make-lock)) (seen '()))
     (with-raw-peer (client peer-in peer-out
                     :dispatch dispatch
                     :on-notification (lambda (m p) (declare (ignore m))
                                        (sleep 0.02)
-                                       (bt2:with-lock-held (lock) (push p seen))))
+                                       (stack-concurrency:with-lock (lock) (push p seen))))
       (loop for i below 10 do (%peer-send peer-out (%notification "n" i)))
       (close peer-out)
       (ok (rpc-backend-stdio:stdio-rpc-transport-wait-closed client :timeout 5)
@@ -262,7 +262,7 @@
     (let ((start (get-internal-real-time)))
       (ok (null (rpc-backend-stdio:stdio-rpc-transport-wait-closed client :timeout 0.3)))
       (ok (< (%elapsed-since start) 3)))
-    (let ((waiter (bt2:make-thread
+    (let ((waiter (stack-concurrency:make-thread
                    (lambda () (rpc-backend-stdio:stdio-rpc-transport-wait-closed client :timeout 10)))))
       (sleep 0.1)
       (close peer-out)
@@ -272,12 +272,12 @@
 
 (deftest-parametrize dispatch-error-mapping
     ((dispatch) :ids ("reader" "serial" "concurrent") (:reader) (:serial) (:concurrent))
-  (let ((ids (make-hash-table :test 'equal)) (lock (bt2:make-lock)))
+  (let ((ids (make-hash-table :test 'equal)) (lock (stack-concurrency:make-lock)))
     (with-raw-peer (client peer-in peer-out
                     :dispatch dispatch
                     :on-request (lambda (m p)
                                   (declare (ignore p))
-                                  (bt2:with-lock-held (lock)
+                                  (stack-concurrency:with-lock (lock)
                                     (setf (gethash m ids) rpc-backend-stdio:*stdio-rpc-request-id*))
                                   (cond ((equal m "rpc-fail")
                                          (error 'rpc-protocol:rpc-error :code -32050 :message "no"

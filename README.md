@@ -151,3 +151,14 @@ goes on.
   standard io syntax a new thread gets, so `~S` of a base-string printed
   `#A((3) BASE-CHAR . "abc")` and an unreadable object signalled. A
   handler's own bindings still win.
+
+### 0.6.3
+
+- Threads, locks and condition variables come from concurrency-protocol
+  0.1.0; bordeaux-threads is gone (#28). On CCL a close no longer fails
+  with "ACQUIRE-LOCK does not implement :TIMEOUT".
+- New threads see global values, not bt2's standard io syntax; handler
+  threads still get the starting thread's io syntax (0.6.2).
+- `make-stdio-pipe` ends answer `open-stream-p` after a close on CCL too.
+- Tests pass on SBCL, CCL and ECL. ECL skips the stack-exhaustion cases:
+  a stack overflow in a thread kills the ECL image (#29).

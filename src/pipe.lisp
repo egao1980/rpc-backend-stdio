@@ -48,9 +48,9 @@ never interleaved with another writer's, even while it waits for space."
   (count 0 :type fixnum)
   (writer-closed nil)
   (reader-closed nil)
-  (lock (bt2:make-lock :name "stdio pipe"))
-  (cv (bt2:make-condition-variable :name "stdio pipe"))
-  (write-mutex (bt2:make-lock :name "stdio pipe writer")))
+  (lock (stack-concurrency:make-lock :name "stdio pipe"))
+  (cv (stack-concurrency:make-condition-variable :name "stdio pipe"))
+  (write-mutex (stack-concurrency:make-lock :name "stdio pipe writer")))
 
 (defclass %pipe-stream (trivial-gray-streams:fundamental-character-stream)
   ((pipe :initarg :pipe :reader %stream-pipe)))
@@ -77,7 +77,7 @@ never interleaved with another writer's, even while it waits for space."
   (let ((char (schar (%pipe-buffer pipe) (%pipe-start pipe))))
     (setf (%pipe-start pipe) (mod (1+ (%pipe-start pipe)) (%pipe-capacity pipe)))
     (decf (%pipe-count pipe))
-    (bt2:condition-broadcast (%pipe-cv pipe))   ; space for a waiting writer
+    (stack-concurrency:condition-broadcast (%pipe-cv pipe))   ; space for a waiting writer
     char))
 
 (defun %pipe-read (stream hang)
@@ -87,13 +87,13 @@ never interleaved with another writer's, even while it waits for space."
       (setf (%pipe-unread stream) nil)
       (return-from %pipe-read unread)))
   (let ((pipe (%stream-pipe stream)))
-    (bt2:with-lock-held ((%pipe-lock pipe))
+    (stack-concurrency:with-lock ((%pipe-lock pipe))
       (loop
         (cond ((plusp (%pipe-count pipe)) (return (%pipe-pop pipe)))
               ((or (%pipe-writer-closed pipe) (%pipe-reader-closed pipe)) (return :eof))
               ((not hang) (return nil)))
         ;; The timeout only bounds the cost of a missed wakeup.
-        (bt2:condition-wait (%pipe-cv pipe) (%pipe-lock pipe) :timeout 1)))))
+        (stack-concurrency:condition-wait (%pipe-cv pipe) (%pipe-lock pipe) :timeout 1)))))
 
 (defmethod trivial-gray-streams:stream-read-char ((stream %pipe-input))
   (%pipe-read stream t))
@@ -114,7 +114,7 @@ never interleaved with another writer's, even while it waits for space."
 (defmethod trivial-gray-streams:stream-listen ((stream %pipe-input))
   (or (and (%pipe-unread stream) t)
       (let ((pipe (%stream-pipe stream)))
-        (bt2:with-lock-held ((%pipe-lock pipe))
+        (stack-concurrency:with-lock ((%pipe-lock pipe))
           (plusp (%pipe-count pipe))))))
 
 (defmethod trivial-gray-streams:stream-read-line ((stream %pipe-input))
@@ -130,9 +130,9 @@ never interleaved with another writer's, even while it waits for space."
 (defmethod trivial-gray-streams:stream-clear-input ((stream %pipe-input))
   (setf (%pipe-unread stream) nil)
   (let ((pipe (%stream-pipe stream)))
-    (bt2:with-lock-held ((%pipe-lock pipe))
+    (stack-concurrency:with-lock ((%pipe-lock pipe))
       (setf (%pipe-start pipe) 0 (%pipe-count pipe) 0)
-      (bt2:condition-broadcast (%pipe-cv pipe))))
+      (stack-concurrency:condition-broadcast (%pipe-cv pipe))))
   nil)
 
 ;;; Writing (any number of threads).
@@ -141,8 +141,8 @@ never interleaved with another writer's, even while it waits for space."
     ((stream %pipe-output) string &optional (start 0) end)
   (let ((pipe (%stream-pipe stream))
         (end (or end (length string))))
-    (bt2:with-lock-held ((%pipe-write-mutex pipe))
-      (bt2:with-lock-held ((%pipe-lock pipe))
+    (stack-concurrency:with-lock ((%pipe-write-mutex pipe))
+      (stack-concurrency:with-lock ((%pipe-lock pipe))
         (loop for i from start below end
               do (loop
                    (when (or (%pipe-reader-closed pipe) (%pipe-writer-closed pipe))
@@ -151,14 +151,14 @@ never interleaved with another writer's, even while it waits for space."
                      (return))
                    ;; Full: let the reader drain. CONDITION-WAIT releases LOCK
                    ;; only; WRITE-MUTEX stays held, so other writers queue.
-                   (bt2:condition-broadcast (%pipe-cv pipe))
-                   (bt2:condition-wait (%pipe-cv pipe) (%pipe-lock pipe) :timeout 1))
+                   (stack-concurrency:condition-broadcast (%pipe-cv pipe))
+                   (stack-concurrency:condition-wait (%pipe-cv pipe) (%pipe-lock pipe) :timeout 1))
                  (setf (schar (%pipe-buffer pipe)
                               (mod (+ (%pipe-start pipe) (%pipe-count pipe))
                                    (%pipe-capacity pipe)))
                        (char string i))
                  (incf (%pipe-count pipe)))
-        (bt2:condition-broadcast (%pipe-cv pipe)))))
+        (stack-concurrency:condition-broadcast (%pipe-cv pipe)))))
   string)
 
 (defmethod trivial-gray-streams:stream-write-char ((stream %pipe-output) char)
@@ -179,11 +179,11 @@ never interleaved with another writer's, even while it waits for space."
 
 (defun %pipe-close-side (stream side)
   (let ((pipe (%stream-pipe stream)))
-    (bt2:with-lock-held ((%pipe-lock pipe))
+    (stack-concurrency:with-lock ((%pipe-lock pipe))
       (ecase side
         (:reader (setf (%pipe-reader-closed pipe) t))
         (:writer (setf (%pipe-writer-closed pipe) t)))
-      (bt2:condition-broadcast (%pipe-cv pipe)))))
+      (stack-concurrency:condition-broadcast (%pipe-cv pipe)))))
 
 (defmethod close ((stream %pipe-input) &key abort)
   (declare (ignore abort))
@@ -194,6 +194,15 @@ never interleaved with another writer's, even while it waits for space."
   (declare (ignore abort))
   (%pipe-close-side stream :writer)
   (call-next-method))
+
+;; Not every Lisp's fundamental stream tracks CLOSE (CCL: OPEN-STREAM-P stays
+;; T), so each end answers from its own side's flag (0.6.3). Defined only
+;; where OPEN-STREAM-P is generic.
+(when (typep #'open-stream-p 'generic-function)
+  (defmethod open-stream-p ((stream %pipe-input))
+    (not (%pipe-reader-closed (%stream-pipe stream))))
+  (defmethod open-stream-p ((stream %pipe-output))
+    (not (%pipe-writer-closed (%stream-pipe stream)))))
 
 (defun make-stdio-pipe (&key (capacity 65536))
   "→ (values input output), an in-memory character pipe (see the header)."
