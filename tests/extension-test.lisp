@@ -25,7 +25,7 @@
       (rpc-backend-stdio:make-stdio-rpc-pair :class '%sub-transport
                                              :on-notification (lambda (m p) (declare (ignore m p))))
     (unwind-protect
-         (let ((thread (bt2:make-thread
+         (let ((thread (stack-concurrency:make-thread
                         (lambda () (ignore-errors (rpc-protocol:rpc-serve (lambda (m p) (declare (ignore m)) p)
                                                                            :transport server)))
                         :name "class-pair-serve")))
@@ -40,7 +40,7 @@
 (deftest peer-closed-condition
   (with-raw-peer (client peer-in peer-out)
     (let* ((outcome nil)
-           (thread (bt2:make-thread
+           (thread (stack-concurrency:make-thread
                     (lambda ()
                       (setf outcome
                             (handler-case (progn (rpc-protocol:rpc-call "x" nil :transport client) :returned)

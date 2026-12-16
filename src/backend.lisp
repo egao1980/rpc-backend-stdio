@@ -211,7 +211,7 @@
    (command :initarg :command :initform nil :accessor transport-command)
    (process :initform nil :accessor transport-process)
    (next-id :initform 0 :accessor transport-next-id)
-   (write-lock :initform (bt2:make-lock :name "stdio-rpc write") :reader transport-write-lock
+   (write-lock :initform (stack-concurrency:make-lock :name "stdio-rpc write") :reader transport-write-lock
                :documentation "Held for each line written, so a notification sent from
 another thread never interleaves with a response.")
    ;; 0.2.0 (given; the behaviour is the implementation's, see the header)
@@ -234,11 +234,11 @@ another thread never interleaves with a response.")
            :documentation "The client's reader thread, or NIL.")
    (pending :initform (make-hash-table :test 'equal) :reader transport-pending
             :documentation "Client: id → the waiting call's cell.")
-   (state-lock :initform (bt2:make-lock :name "stdio-rpc state") :reader transport-state-lock)
+   (state-lock :initform (stack-concurrency:make-lock :name "stdio-rpc state") :reader transport-state-lock)
    (closed :initform nil :accessor transport-closed
            :documentation "True once the input reached EOF or the transport was closed.")
    ;; 0.2.0 (internal)
-   (state-cv :initform (bt2:make-condition-variable :name "stdio-rpc state")
+   (state-cv :initform (stack-concurrency:make-condition-variable :name "stdio-rpc state")
              :reader transport-state-cv
              :documentation "Broadcast, under STATE-LOCK, whenever a pending cell is
 answered or CLOSED becomes true; RPC-CALL waits on it.")
@@ -415,7 +415,7 @@ CLOSE-STDIO-RPC-TRANSPORT never closes them."
            (write-char #\newline stream)
            (finish-output stream)))
     (if transport
-        (bt2:with-lock-held ((transport-write-lock transport)) (emit))
+        (stack-concurrency:with-lock ((transport-write-lock transport)) (emit))
         (emit))))
 
 (defun %raise-rpc (msg)
@@ -519,21 +519,21 @@ response in MESSAGE (:DONE). Read and written under STATE-LOCK."
 (defun %mark-closed (transport)
   "INPUT reached EOF, failed, or the transport was closed: every waiting call
 and every later call signals \"peer closed\"."
-  (bt2:with-lock-held ((transport-state-lock transport))
+  (stack-concurrency:with-lock ((transport-state-lock transport))
     (setf (transport-closed transport) t)
-    (bt2:condition-broadcast (transport-state-cv transport))))
+    (stack-concurrency:condition-broadcast (transport-state-cv transport))))
 
 (defun %route-response (transport msg)
   (multiple-value-bind (id has-id) (gethash "id" msg)
     (when has-id
-      (bt2:with-lock-held ((transport-state-lock transport))
+      (stack-concurrency:with-lock ((transport-state-lock transport))
         (let ((cell (gethash id (transport-pending transport))))
           ;; A response nobody waits for (unknown, or timed out) is dropped.
           (when cell
             (remhash id (transport-pending transport))
             (setf (%cell-message cell) msg
                   (%cell-status cell) :done)
-            (bt2:condition-broadcast (transport-state-cv transport))))))))
+            (stack-concurrency:condition-broadcast (transport-state-cv transport))))))))
 
 (defun %no-request-handler (method params)
   (declare (ignore method params))
@@ -577,11 +577,11 @@ batch's answer. A serving transport's RPC-SERVE handler comes first."
           (setf (cdr (transport-queue-tail transport)) cell)
           (setf (transport-queue transport) cell))
       (setf (transport-queue-tail transport) cell))
-    (bt2:condition-broadcast (transport-state-cv transport))))
+    (stack-concurrency:condition-broadcast (transport-state-cv transport))))
 
 (defun %enqueue (transport kind msg)
   "Queue MSG for the dispatcher thread (under STATE-LOCK)."
-  (bt2:with-lock-held ((transport-state-lock transport))
+  (stack-concurrency:with-lock ((transport-state-lock transport))
     (%enqueue-locked transport kind msg)))
 
 (defun %take (transport)
@@ -593,7 +593,7 @@ releases what it held to this thread). A taken item counts as ACTIVE until
 %DONE."
   (let ((lock (transport-state-lock transport))
         (cv (transport-state-cv transport)))
-    (bt2:with-lock-held (lock)
+    (stack-concurrency:with-lock (lock)
       (loop
         (cond ((transport-closed-by-user transport)
                (setf (transport-queue transport) nil
@@ -606,15 +606,15 @@ releases what it held to this thread). A taken item counts as ACTIVE until
                     (not (transport-barrier-active transport))
                     (null (transport-held transport)))
                (return nil)))
-        (bt2:condition-wait cv lock)))))
+        (stack-concurrency:condition-wait cv lock)))))
 
 (defun %done (transport &optional thread)
   "A handler off the reader thread finished (THREAD: a request worker)."
-  (bt2:with-lock-held ((transport-state-lock transport))
+  (stack-concurrency:with-lock ((transport-state-lock transport))
     (decf (transport-active transport))
     (when thread
       (setf (transport-workers transport) (delete thread (transport-workers transport))))
-    (bt2:condition-broadcast (transport-state-cv transport))))
+    (stack-concurrency:condition-broadcast (transport-state-cv transport))))
 
 (defun %dispatcher-loop (transport output)
   (catch '%stop-worker                  ; CLOSE-STDIO-RPC-TRANSPORT's last resort
@@ -638,7 +638,7 @@ worker releases them."
       ;; The worker removes itself under STATE-LOCK, held here until it is
       ;; pushed, so it is never removed before it is added.
       (setf thread
-            (bt2:make-thread
+            (stack-concurrency:make-thread
              (lambda ()
                (unwind-protect
                     (catch '%stop-worker
@@ -648,7 +648,7 @@ worker releases them."
                  ;; the barrier goes now, before this worker counts as done.
                  (when barrier
                    (%release-held transport output))
-                 (%done transport (bt2:current-thread))))
+                 (%done transport (stack-concurrency:current-thread))))
              :name "stdio-rpc request"))
       (push thread (transport-workers transport)))))
 
@@ -677,7 +677,7 @@ barrier that runs."
 (defun %release-held (transport output)
   "A barrier's answer is out: dispatch the messages held behind it, oldest
 first, until one of them is a barrier again (it holds the rest)."
-  (bt2:with-lock-held ((transport-state-lock transport))
+  (stack-concurrency:with-lock ((transport-state-lock transport))
     (setf (transport-barrier-active transport) nil)
     (if (transport-closed-by-user transport)
         (setf (transport-held transport) nil)
@@ -685,7 +685,7 @@ first, until one of them is a barrier again (it holds the rest)."
                          (not (transport-barrier-active transport)))
               do (destructuring-bind (kind . msg) (pop (transport-held transport))
                    (%dispatch-concurrent-locked transport output kind msg))))
-    (bt2:condition-broadcast (transport-state-cv transport))))
+    (stack-concurrency:condition-broadcast (transport-state-cv transport))))
 
 (defun %serves-p (transport)
   "True when TRANSPORT answers bad lines: it has ON-REQUEST, or RPC-SERVE runs
@@ -698,7 +698,7 @@ it dispatched (0.6.0)."
   (ecase (stdio-rpc-transport-dispatch transport)
     (:reader (%handle-incoming transport output kind msg))
     (:serial (%enqueue transport kind msg))
-    (:concurrent (bt2:with-lock-held ((transport-state-lock transport))
+    (:concurrent (stack-concurrency:with-lock ((transport-state-lock transport))
                    (%dispatch-concurrent-locked transport output kind msg)))))
 
 (defun %route-message (transport output msg)
@@ -768,16 +768,16 @@ the answer is dropped."
 (defun %ensure-reader (transport input output)
   "Start the reader thread on INPUT unless it runs or the transport is closed.
 The handlers then see this thread's io syntax (0.6.2, #26)."
-  (bt2:with-lock-held ((transport-state-lock transport))
+  (stack-concurrency:with-lock ((transport-state-lock transport))
     (unless (or (transport-reader transport) (transport-closed transport))
       (setf (transport-serve-bindings transport)
             (%capture-bindings *inherited-io-syntax*))
       (unless (eq :reader (stdio-rpc-transport-dispatch transport))
         (setf (transport-dispatcher transport)
-              (bt2:make-thread (lambda () (%dispatcher-loop transport output))
+              (stack-concurrency:make-thread (lambda () (%dispatcher-loop transport output))
                                :name "stdio-rpc dispatcher")))
       (setf (transport-reader transport)
-            (bt2:make-thread (lambda () (%reader-loop transport input output))
+            (stack-concurrency:make-thread (lambda () (%reader-loop transport input output))
                              :name "stdio-rpc reader"))))
   transport)
 
@@ -790,7 +790,7 @@ NIL when TIMEOUT seconds passed first."
         (deadline (and timeout
                        (+ (get-internal-real-time)
                           (round (* timeout internal-time-units-per-second))))))
-    (bt2:with-lock-held (lock)
+    (stack-concurrency:with-lock (lock)
       (loop
         (when (and (or (transport-closed transport) (transport-closed-by-user transport))
                    (zerop (transport-active transport))
@@ -803,8 +803,8 @@ NIL when TIMEOUT seconds passed first."
             (let ((remaining (/ (- deadline (get-internal-real-time))
                                 internal-time-units-per-second)))
               (when (<= remaining 0) (return nil))
-              (bt2:condition-wait cv lock :timeout remaining))
-            (bt2:condition-wait cv lock))))))
+              (stack-concurrency:condition-wait cv lock :timeout remaining))
+            (stack-concurrency:condition-wait cv lock))))))
 
 (defun %await (transport cell timeout)
   "Wait, under STATE-LOCK, until CELL is answered, the transport closes, or
@@ -814,7 +814,7 @@ TIMEOUT seconds pass. → :DONE, :CLOSED or :TIMEOUT."
         (deadline (and timeout
                        (+ (get-internal-real-time)
                           (round (* timeout internal-time-units-per-second))))))
-    (bt2:with-lock-held (lock)
+    (stack-concurrency:with-lock (lock)
       (loop
         (cond ((eq :done (%cell-status cell)) (return :done))
               ((transport-closed transport) (return :closed)))
@@ -822,12 +822,12 @@ TIMEOUT seconds pass. → :DONE, :CLOSED or :TIMEOUT."
             (let ((remaining (/ (- deadline (get-internal-real-time))
                                 internal-time-units-per-second)))
               (when (<= remaining 0) (return :timeout))
-              (bt2:condition-wait cv lock :timeout remaining))
-            (bt2:condition-wait cv lock))))))
+              (stack-concurrency:condition-wait cv lock :timeout remaining))
+            (stack-concurrency:condition-wait cv lock))))))
 
 (defmethod rpc-protocol:backend-rpc-call
     ((transport stdio-rpc-transport) method params &key timeout id)
-  (when (eq (bt2:current-thread) (transport-reader transport))
+  (when (eq (stack-concurrency:current-thread) (transport-reader transport))
     ;; Only the reader could read the response: waiting here never ends.
     (error 'rpc-protocol:rpc-error
            :message (format nil "~a ~s ~a" "rpc-call" method
@@ -837,7 +837,7 @@ TIMEOUT seconds pass. → :DONE, :CLOSED or :TIMEOUT."
     (let ((cell (%make-cell))
           (pending (transport-pending transport)))
       ;; Register before writing: a fast peer must find the cell.
-      (bt2:with-lock-held ((transport-state-lock transport))
+      (stack-concurrency:with-lock ((transport-state-lock transport))
         (when (transport-closed transport)
           (%peer-closed))
         (setf id (or id (incf (transport-next-id transport)))
@@ -856,7 +856,7 @@ TIMEOUT seconds pass. → :DONE, :CLOSED or :TIMEOUT."
                        :method method :seconds timeout
                        :message (format nil "~s timed out after ~a s" method timeout)))))
         ;; Timeout, peer closed or unwind: a late response finds no cell.
-        (bt2:with-lock-held ((transport-state-lock transport))
+        (stack-concurrency:with-lock ((transport-state-lock transport))
           (when (eq cell (gethash id pending))
             (remhash id pending)))))))
 
@@ -895,7 +895,7 @@ RPC-SERVE see (0.6.0), as the :READER loop's handlers do.")
   "RPC-SERVE under :SERIAL or :CONCURRENT (0.6.0, #22): this thread reads and
 routes as a client's reader does; handlers run where :DISPATCH says. Returns
 once the input reached EOF and every handler finished."
-  (bt2:with-lock-held ((transport-state-lock transport))
+  (stack-concurrency:with-lock ((transport-state-lock transport))
     (when (transport-reader transport)
       (error 'rpc-protocol:rpc-error
              :message "the transport is a client (its reader thread runs)"
@@ -905,9 +905,9 @@ once the input reached EOF and every handler finished."
           (%capture-bindings (append *serve-bound-streams* *inherited-io-syntax*))
           ;; A handler's RPC-CALL then finds the reader (this thread) and
           ;; waits for its response; no second reader is started.
-          (transport-reader transport) (bt2:current-thread)
+          (transport-reader transport) (stack-concurrency:current-thread)
           (transport-dispatcher transport)
-          (bt2:make-thread (lambda () (%dispatcher-loop transport output))
+          (stack-concurrency:make-thread (lambda () (%dispatcher-loop transport output))
                            :name "stdio-rpc dispatcher")))
   (%reader-loop transport input output)
   (stdio-rpc-transport-wait-closed transport)
@@ -960,9 +960,9 @@ it more than a second."
   (let ((out (transport-output transport))
         (lock (transport-write-lock transport)))
     (when out
-      (if (bt2:acquire-lock lock :timeout 1)
+      (if (stack-concurrency:acquire-lock lock :timeout 1)
           (unwind-protect (%close-quietly out)
-            (bt2:release-lock lock))
+            (stack-concurrency:release-lock lock))
           (%close-quietly out)))))
 
 (defun %stop-process (process force timeout)
@@ -979,11 +979,11 @@ it more than a second."
   "Join THREAD when it ends within SECONDS. → T, or NIL while it still runs."
   (let ((deadline (+ (get-internal-real-time)
                      (round (* seconds internal-time-units-per-second)))))
-    (loop while (and (bt2:thread-alive-p thread)
+    (loop while (and (stack-concurrency:thread-alive-p thread)
                      (< (get-internal-real-time) deadline))
           do (sleep 0.01))
-    (unless (bt2:thread-alive-p thread)
-      (handler-case (bt2:join-thread thread) (error () nil))
+    (unless (stack-concurrency:thread-alive-p thread)
+      (handler-case (stack-concurrency:join-thread thread) (error () nil))
       t)))
 
 (defun %close-bounded (stream seconds)
@@ -991,7 +991,7 @@ it more than a second."
 was closed in time. On Windows, closing a pipe while another thread's read is
 pending blocks until that read ends (rpc-backend-stdio#10, #12)."
   (or (null stream)
-      (%join-reader (bt2:make-thread (lambda () (%close-quietly stream))
+      (%join-reader (stack-concurrency:make-thread (lambda () (%close-quietly stream))
                                      :name "stdio-rpc close")
                     seconds)))
 
@@ -999,10 +999,10 @@ pending blocks until that read ends (rpc-backend-stdio#10, #12)."
   "See the header (0.2.0: stdin first, TIMEOUT, the reader thread; 0.3.1:
 GRACE seconds for EOF on the child's stdout once it exited)."
   (check-type grace (real 0))
-  (when (bt2:with-lock-held ((transport-state-lock transport))
+  (when (stack-concurrency:with-lock ((transport-state-lock transport))
           (prog1 (shiftf (transport-closed-by-user transport) t)
             ;; The dispatcher stops taking queued messages.
-            (bt2:condition-broadcast (transport-state-cv transport))))
+            (stack-concurrency:condition-broadcast (transport-state-cv transport))))
     (return-from close-stdio-rpc-transport transport))
   (let ((process (transport-process transport))
         (input (transport-input transport))
@@ -1033,7 +1033,7 @@ GRACE seconds for EOF on the child's stdout once it exited)."
             ;; Last resort: a read that close cannot wake (a foreign stream).
             ;; The reader unwinds to its CATCH, marking the transport closed.
             (handler-case
-                (bt2:interrupt-thread reader (lambda () (throw '%stop-reader nil)))
+                (stack-concurrency:interrupt-thread reader (lambda () (throw '%stop-reader nil)))
               (error () nil))
             (%join-reader reader 1))))
       (unless input-closed
@@ -1048,16 +1048,16 @@ GRACE seconds for EOF on the child's stdout once it exited)."
 
 (defun %stop-workers (transport)
   (flet ((threads ()
-           (bt2:with-lock-held ((transport-state-lock transport))
+           (stack-concurrency:with-lock ((transport-state-lock transport))
              (let ((d (transport-dispatcher transport)))
                (append (and d (list d)) (copy-list (transport-workers transport)))))))
     (let ((deadline (+ (get-internal-real-time) (* 2 internal-time-units-per-second))))
-      (loop while (and (some #'bt2:thread-alive-p (threads))
+      (loop while (and (some #'stack-concurrency:thread-alive-p (threads))
                        (< (get-internal-real-time) deadline))
             do (sleep 0.01)))
     (dolist (thread (threads))
-      (when (bt2:thread-alive-p thread)
-        (handler-case (bt2:interrupt-thread thread (lambda () (throw '%stop-worker nil)))
+      (when (stack-concurrency:thread-alive-p thread)
+        (handler-case (stack-concurrency:interrupt-thread thread (lambda () (throw '%stop-worker nil)))
           (error () nil))))
     (dolist (thread (threads))
       (%join-reader thread 1))))

@@ -11,7 +11,7 @@
 object with ~S (or the error), 255 with ~A."
   (declare (ignore method params))
   (list (format nil "~S" (coerce "abc" 'base-string))
-        (handler-case (subseq (format nil "~S" (bt2:make-lock)) 0 2)
+        (handler-case (subseq (format nil "~S" (stack-concurrency:make-lock)) 0 2)
           (error (e) (format nil "error: ~a" (type-of e))))
         (format nil "~A" 255)))
 
@@ -22,7 +22,7 @@ and *PRINT-BASE* 16; → the result of one request."
     (multiple-value-bind (peer-in s-out) (rpc-backend-stdio:make-stdio-pipe)
       (let* ((tx (rpc-backend-stdio:make-stdio-rpc-transport
                   :input s-in :output s-out :dispatch dispatch))
-             (thread (bt2:make-thread
+             (thread (stack-concurrency:make-thread
                       (lambda ()
                         (let ((*print-readably* nil) (*print-base* 16))
                           (handler-case (rpc-protocol:rpc-serve handler :transport tx)

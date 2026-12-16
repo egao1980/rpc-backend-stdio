@@ -82,8 +82,8 @@
   (multiple-value-bind (server-in peer-out) (rpc-backend-stdio:make-stdio-pipe)
     (multiple-value-bind (peer-in server-out) (rpc-backend-stdio:make-stdio-pipe)
       (let* ((server (rpc-backend-stdio:make-stdio-rpc-transport :input server-in :output server-out))
-             (thread (bt2:make-thread (lambda ()
-                                        (ignore-errors (rpc-protocol:rpc-serve #'%peer-handler :transport server)))
+             (thread (stack-concurrency:make-thread (lambda ()
+                                                      (ignore-errors (rpc-protocol:rpc-serve #'%peer-handler :transport server)))
                                       :name "errors-serve")))
         (unwind-protect
              (progn
@@ -163,3 +163,34 @@ ready, and exits at EOF on stdin."
                  "the transport is closed")))
       (handler-bind ((warning #'muffle-warning))
         (rpc-backend-stdio:close-stdio-rpc-transport tx :force t)))))
+
+(deftest close-while-a-writer-holds-the-write-lock
+  ;; 0.6.3 (#28): a writer blocked on a full pipe holds the write lock; the
+  ;; close takes it with a timeout (once "ACQUIRE-LOCK does not implement
+  ;; :TIMEOUT" on CCL), closes the pipe anyway and so wakes the writer.
+  (multiple-value-bind (in peer-out) (rpc-backend-stdio:make-stdio-pipe)
+    (multiple-value-bind (peer-in out) (rpc-backend-stdio:make-stdio-pipe :capacity 8)
+      (declare (ignore peer-in))
+      (let* ((tx (rpc-backend-stdio:make-stdio-rpc-transport :input in :output out))
+             (outcome nil)
+             (writer (stack-concurrency:make-thread
+                      (lambda ()
+                        (setf outcome
+                              (handler-case
+                                  (progn (rpc-protocol:rpc-notify
+                                          "big" (make-string 100 :initial-element #\x)
+                                          :transport tx)
+                                    :sent)
+                                (error () :failed))))
+                      :name "close-lock-writer")))
+        (unwind-protect
+             (progn
+               (sleep 0.3)
+               (ok (null outcome) "the writer waits on the full pipe")
+               (let ((start (get-internal-real-time)))
+                 (ok (eq tx (rpc-backend-stdio:close-stdio-rpc-transport tx))
+                     "close returns, no lock error")
+                 (ok (< (%elapsed-since start) 3) "within the lock timeout"))
+               (ok (%join writer 5) "the writer wakes")
+               (ok (eq :failed outcome) "its write fails: the pipe closed"))
+          (ignore-errors (close peer-out)))))))

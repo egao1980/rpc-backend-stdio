@@ -6,21 +6,21 @@
 (deftest start-reader-nil-defers-the-reader
   (multiple-value-bind (in out) (rpc-backend-stdio:make-stdio-pipe)
     (let* ((seen '())
-           (lock (bt2:make-lock))
+           (lock (stack-concurrency:make-lock))
            (tx (rpc-backend-stdio:make-stdio-rpc-transport
                 :input in :output (make-broadcast-stream)
                 :start-reader nil
                 :on-notification (lambda (m p)
-                                   (bt2:with-lock-held (lock) (push (list m p) seen))))))
+                                   (stack-concurrency:with-lock (lock) (push (list m p) seen))))))
       (unwind-protect
            (progn
              (write-line "{\"jsonrpc\":\"2.0\",\"method\":\"early\",\"params\":1}" out)
              (finish-output out)
              (sleep 0.2)
-             (ok (null (bt2:with-lock-held (lock) seen)) "nothing handled before start")
+             (ok (null (stack-concurrency:with-lock (lock) seen)) "nothing handled before start")
              (ok (eq tx (rpc-backend-stdio:start-stdio-rpc-transport tx)))
-             (ok (%wait-until (lambda () (bt2:with-lock-held (lock) seen))))
-             (ok (equal '(("early" 1)) (bt2:with-lock-held (lock) seen)) "handled after start")
+             (ok (%wait-until (lambda () (stack-concurrency:with-lock (lock) seen))))
+             (ok (equal '(("early" 1)) (stack-concurrency:with-lock (lock) seen)) "handled after start")
              (ok (eq tx (rpc-backend-stdio:start-stdio-rpc-transport tx)) "idempotent"))
         (close out)
         (rpc-backend-stdio:close-stdio-rpc-transport tx)))))
@@ -30,7 +30,7 @@
       (rpc-backend-stdio:make-stdio-rpc-pair :start-reader nil
                                              :on-notification (lambda (m p) (declare (ignore m p))))
     (unwind-protect
-         (let ((thread (bt2:make-thread
+         (let ((thread (stack-concurrency:make-thread
                         (lambda () (ignore-errors (rpc-protocol:rpc-serve (lambda (m p) (declare (ignore m)) p)
                                                                            :transport server)))
                         :name "start-pair-serve")))

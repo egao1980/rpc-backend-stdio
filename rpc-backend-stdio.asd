@@ -1,10 +1,10 @@
 (defsystem "rpc-backend-stdio"
-  :version "0.6.2"
+  :version "0.6.3"
   :description "stdio (newline JSON-RPC) transport for rpc-protocol: a server loop that answers parse and request errors and dispatches handlers (:dispatch :serial / :concurrent, 0.6.0), a client that demultiplexes responses, notifications and server requests on a reader thread, request handlers dispatched off the reader (:dispatch :serial / :concurrent) so they can call the peer back, serious conditions (stack / heap exhaustion) answered -32603, peer-mode parse / envelope error answers, a bounded close, the :command child's environment and working directory, barrier requests (:barrier-methods: what a peer pipelines after an initialize waits for its answer), and in-memory pipe pairs for tests"
   :author "Nikolai Matiushev"
   :license "MIT"
-  :depends-on ("rpc-protocol" "rpc-protocol-json" "process-protocol" "bordeaux-threads"
-               "trivial-gray-streams")
+  :depends-on ("rpc-protocol" "rpc-protocol-json" "process-protocol"
+               (:version "concurrency-protocol" "0.1.0") "trivial-gray-streams")
   :properties (:cl-repo (:ci (:with ("dissect"))))
   :serial t
   :pathname "src"
@@ -14,7 +14,7 @@
   :in-order-to ((test-op (test-op "rpc-backend-stdio/tests"))))
 
 (defsystem "rpc-backend-stdio/tests"
-  :depends-on ("rpc-backend-stdio" "process-backend-uiop" "rove" "bordeaux-threads")
+  :depends-on ("rpc-backend-stdio" "process-backend-uiop" "concurrency-protocol" "rove")
   :pathname "tests"
   :serial t
   :components ((:file "package")

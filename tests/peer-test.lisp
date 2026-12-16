@@ -23,8 +23,8 @@ seconds pass (→ NIL)."
 (defun %join (thread &optional (timeout 10))
   "Join THREAD when it finishes within TIMEOUT seconds. → T, or NIL (the
 thread is left behind)."
-  (when (%wait-until (lambda () (not (bt2:thread-alive-p thread))) :timeout timeout)
-    (bt2:join-thread thread)
+  (when (%wait-until (lambda () (not (stack-concurrency:thread-alive-p thread))) :timeout timeout)
+    (stack-concurrency:join-thread thread)
     t))
 
 (defun %serve-lines (handler &rest lines)
@@ -81,7 +81,7 @@ to NIL and does not count, #17)."
 (deftest pipe-read-blocks-until-written
   (multiple-value-bind (in out) (rpc-backend-stdio:make-stdio-pipe)
     (let* ((got nil)
-           (reader (bt2:make-thread (lambda () (setf got (read-line in nil :eof))))))
+           (reader (stack-concurrency:make-thread (lambda () (setf got (read-line in nil :eof))))))
       (sleep 0.2)
       (ok (null got) "still waiting")
       (write-line "late" out)
@@ -92,7 +92,7 @@ to NIL and does not count, #17)."
 (deftest pipe-close-wakes-reader
   (multiple-value-bind (in out) (rpc-backend-stdio:make-stdio-pipe)
     (let* ((got nil)
-           (reader (bt2:make-thread (lambda () (setf got (read-line in nil :eof))))))
+           (reader (stack-concurrency:make-thread (lambda () (setf got (read-line in nil :eof))))))
       (sleep 0.2)
       (close out)
       (ok (%join reader) "the blocked reader returns")
@@ -102,8 +102,8 @@ to NIL and does not count, #17)."
   (multiple-value-bind (in out) (rpc-backend-stdio:make-stdio-pipe :capacity 8)
     (let* ((done nil)
            (text (make-string 100 :initial-element #\z))
-           (writer (bt2:make-thread (lambda () (write-line text out) (finish-output out)
-                                      (setf done t)))))
+           (writer (stack-concurrency:make-thread (lambda () (write-line text out) (finish-output out)
+                                                    (setf done t)))))
       (sleep 0.2)
       (ok (null done) "the writer waits while 8 characters are unread")
       (ok (equal text (read-line in)) "everything arrives, in order")
@@ -120,7 +120,7 @@ to NIL and does not count, #17)."
     (let* ((n 4) (m 50)
            (writers (loop for i below n
                           collect (let ((c (code-char (+ 97 i))))
-                                    (bt2:make-thread
+                                    (stack-concurrency:make-thread
                                      (lambda ()
                                        (loop repeat m
                                              do (write-string (format nil "~a~%" (make-string 300 :initial-element c)) out))))))))
@@ -153,7 +153,7 @@ to NIL and does not count, #17)."
 client afterwards ends the server's loop."
   (let ((thread (gensym "THREAD")))
     `(multiple-value-bind (,server ,client) (rpc-backend-stdio:make-stdio-rpc-pair ,@keys)
-       (let ((,thread (bt2:make-thread
+       (let ((,thread (stack-concurrency:make-thread
                        (lambda ()
                          (ignore-errors
                           (rpc-protocol:rpc-serve (%pair-handler ,server) :transport ,server)))
@@ -173,7 +173,7 @@ client afterwards ends the server's loop."
 
 (deftest pair-close-ends-the-server
   (multiple-value-bind (server client) (rpc-backend-stdio:make-stdio-rpc-pair)
-    (let ((thread (bt2:make-thread
+    (let ((thread (stack-concurrency:make-thread
                    (lambda () (rpc-protocol:rpc-serve (%pair-handler server) :transport server)))))
       (ok (equal "x" (rpc-protocol:rpc-call "echo" "x" :transport client :timeout 5)))
       (rpc-backend-stdio:close-stdio-rpc-transport client)
@@ -193,10 +193,10 @@ client afterwards ends the server's loop."
 
 (deftest call-skips-interleaved-notifications
   (let* ((seen '())
-         (lock (bt2:make-lock)))
+         (lock (stack-concurrency:make-lock)))
     (with-pair (server client
                 :on-notification (lambda (method params)
-                                   (bt2:with-lock-held (lock) (push (list method params) seen))))
+                                   (stack-concurrency:with-lock (lock) (push (list method params) seen))))
       (ok (equal "done" (rpc-protocol:rpc-call "chatty" "done" :transport client :timeout 5))
           "the response, not a notification, is the result")
       (ok (%wait-until (lambda () (= 3 (length seen)))))
@@ -237,7 +237,7 @@ what is written to PEER-OUT (both pipe ends)."
     (let* ((results (make-array 3 :initial-element nil))
            (threads (loop for i below 3
                           collect (let ((i i))
-                                    (bt2:make-thread
+                                    (stack-concurrency:make-thread
                                      (lambda ()
                                        (setf (aref results i)
                                              (rpc-protocol:rpc-call "echo" i :transport client :timeout 10))))))))
@@ -253,7 +253,7 @@ what is written to PEER-OUT (both pipe ends)."
 
 (deftest call-ids-count-from-one
   (with-raw-peer (client peer-in peer-out)
-    (let ((thread (bt2:make-thread (lambda () (rpc-protocol:rpc-call "echo" "a" :transport client :timeout 10)))))
+    (let ((thread (stack-concurrency:make-thread (lambda () (rpc-protocol:rpc-call "echo" "a" :transport client :timeout 10)))))
       (let ((r (rpc-protocol:decode-message (read-line peer-in))))
         (ok (eql 1 (gethash "id" r)))
         (ok (equal "2.0" (gethash "jsonrpc" r)))
@@ -275,7 +275,7 @@ what is written to PEER-OUT (both pipe ends)."
       ;; The late answer is dropped; the transport still works.
       (let ((r (rpc-protocol:decode-message (read-line peer-in))))
         (%peer-send peer-out (%response (gethash "id" r) "late")))
-      (let ((thread (bt2:make-thread (lambda () (rpc-protocol:rpc-call "echo" 1 :transport client :timeout 10)))))
+      (let ((thread (stack-concurrency:make-thread (lambda () (rpc-protocol:rpc-call "echo" 1 :transport client :timeout 10)))))
         (let ((r (rpc-protocol:decode-message (read-line peer-in))))
           (%peer-send peer-out (%response (gethash "id" r) "fresh")))
         (ok (%join thread))))))
@@ -283,7 +283,7 @@ what is written to PEER-OUT (both pipe ends)."
 (deftest peer-closed-wakes-waiting-calls
   (with-raw-peer (client peer-in peer-out)
     (let* ((outcome nil)
-           (thread (bt2:make-thread
+           (thread (stack-concurrency:make-thread
                     (lambda ()
                       (setf outcome
                             (handler-case (progn (rpc-protocol:rpc-call "x" nil :transport client) :returned)
@@ -297,9 +297,9 @@ what is written to PEER-OUT (both pipe ends)."
           "later calls fail at once"))))
 
 (deftest notifications-before-any-call
-  (let ((seen '()) (lock (bt2:make-lock)))
+  (let ((seen '()) (lock (stack-concurrency:make-lock)))
     (with-raw-peer (client peer-in peer-out
-                    :on-notification (lambda (m p) (bt2:with-lock-held (lock) (push (cons m p) seen))))
+                    :on-notification (lambda (m p) (stack-concurrency:with-lock (lock) (push (cons m p) seen))))
       (%peer-send peer-out (%notification "hello" (%obj "n" 1)))
       (%peer-send peer-out (%notification "hello" (%obj "n" 2)))
       (ok (%wait-until (lambda () (= 2 (length seen))))
@@ -313,7 +313,7 @@ what is written to PEER-OUT (both pipe ends)."
       (%peer-send peer-out (%notification "a"))
       (%peer-send peer-out (%notification "b"))
       (ok (%wait-until (lambda () (= 2 count))) "reading goes on")
-      (let ((thread (bt2:make-thread (lambda () (rpc-protocol:rpc-call "echo" 1 :transport client :timeout 5)))))
+      (let ((thread (stack-concurrency:make-thread (lambda () (rpc-protocol:rpc-call "echo" 1 :transport client :timeout 5)))))
         (let ((r (rpc-protocol:decode-message (read-line peer-in))))
           (%peer-send peer-out (%response (gethash "id" r) 1)))
         (ok (%join thread))))))
@@ -459,11 +459,11 @@ what is written to PEER-OUT (both pipe ends)."
   (let* ((log (merge-pathnames (format nil "rpc-stdio-child-~36r.log" (random (expt 36 8) (make-random-state t)))
                                (uiop:temporary-directory)))
          (seen '())
-         (lock (bt2:make-lock))
+         (lock (stack-concurrency:make-lock))
          (tx (rpc-backend-stdio:make-stdio-rpc-transport
               :command (%child-argv)
               :error-output log
-              :on-notification (lambda (m p) (bt2:with-lock-held (lock) (push (list m p) seen))))))
+              :on-notification (lambda (m p) (stack-concurrency:with-lock (lock) (push (list m p) seen))))))
     (unwind-protect
          (progn
            (let ((got (handler-case (rpc-protocol:rpc-call "chatty" "hi" :transport tx :timeout 120)
