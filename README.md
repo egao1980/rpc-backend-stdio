@@ -162,3 +162,18 @@ goes on.
 - `make-stdio-pipe` ends answer `open-stream-p` after a close on CCL too.
 - Tests pass on SBCL, CCL and ECL. ECL skips the stack-exhaustion cases:
   a stack overflow in a thread kills the ECL image (#29).
+
+### 0.7.0
+
+- `:max-concurrent` (default 32): under `:concurrent` at most this many
+  requests run at once; the rest wait in arrival order (#31).
+- `:max-line-bytes` (default 32 MiB, `nil` = no limit): a longer line is
+  answered -32700 as soon as it passes the limit, without reading it whole;
+  its rest is skipped (#31).
+- `:command`: overlapping first calls launch the child once (#32).
+- Requests and replies go through rpc-protocol-json 0.2.0
+  (`classify-request`, `response-result`, `encode-condition-response`) (#33).
+  Changes: error messages are rpc-protocol-json's (`parse error`,
+  `invalid request: …`); an `id` must be a string, an integer or null; a
+  handler condition other than `rpc-error` answers -32603 `internal error`,
+  its text only with `rpc-protocol-json:*expose-internal-errors*`.

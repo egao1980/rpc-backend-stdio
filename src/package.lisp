@@ -26,4 +26,6 @@
            ;; 0.4.1
            #:stdio-rpc-transport-barrier-methods
            ;; 0.5.0
-           #:start-stdio-rpc-transport))
+           #:start-stdio-rpc-transport
+           #:stdio-rpc-transport-max-concurrent
+           #:stdio-rpc-transport-max-line-bytes))

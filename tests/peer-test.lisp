@@ -420,7 +420,8 @@ what is written to PEER-OUT (both pipe ends)."
     (ok (%wire-null-id-p (%nth 0 raw)) "a request's null id is echoed as null")
     (ok (equal "x" (gethash "result" (%nth 0 out))))
     (ok (eql rpc-protocol:+internal-error+ (%error-code (%nth 1 out))))
-    (ok (search "boom zap" (gethash "message" (gethash "error" (%nth 1 out)))))))
+    (ok (equal "internal error" (gethash "message" (gethash "error" (%nth 1 out))))
+        "0.7.0 (#33): the condition's text stays on the server")))
 
 (deftest serve-ignores-responses-and-blank-lines
   (let ((out (handler-case (%serve-lines #'%echo-handler
