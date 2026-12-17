@@ -205,6 +205,44 @@
 ;;; ran under the standard io syntax: ~S of a base-string printed #A(…) and
 ;;; an unreadable object signalled. A handler's own bindings still win.
 
+;;; 0.7.0: limits and the shared JSON-RPC checks.
+;;;
+;;; :MAX-CONCURRENT (#31; MAKE-STDIO-RPC-TRANSPORT, default 32, an integer
+;;; >= 1): under :CONCURRENT at most this many requests run at once, on both
+;;; sides. A request read while that many run waits, in arrival order, until
+;;; one finishes; notifications still go to the dispatcher at once, unless a
+;;; barrier request waits (then everything read after it waits too). Waiting
+;;; requests count as queued: WAIT-CLOSED waits for them,
+;;; CLOSE-STDIO-RPC-TRANSPORT drops them. STDIO-RPC-TRANSPORT-MAX-CONCURRENT
+;;; reads it.
+;;;
+;;; :MAX-LINE-BYTES (#31; default 32 MiB, NIL for no limit): a line longer
+;;; than this many UTF-8 octets is not read whole. As soon as it passes the
+;;; limit a serving side (the server loop, a peer with ON-REQUEST, a
+;;; dispatched RPC-SERVE) answers -32700 "parse error: line longer than N
+;;; octets" with "id": null; a plain client drops it. Its rest is read and
+;;; thrown away up to the next LF, and reading goes on.
+;;; STDIO-RPC-TRANSPORT-MAX-LINE-BYTES reads it.
+;;;
+;;; :COMMAND (#32): the first use launches the child under a lock, so calls
+;;; that overlap launch it once.
+;;;
+;;; Requests and replies (#33) go through rpc-protocol-json 0.2.0:
+;;; RPC-PROTOCOL-JSON:CLASSIFY-REQUEST checks every line (batches allowed,
+;;; "params" any value), RPC-PROTOCOL-JSON:RESPONSE-RESULT reads a reply, and
+;;; RPC-PROTOCOL-JSON:ENCODE-CONDITION-RESPONSE answers a handler's condition.
+;;; This changes the 0.2.0 tables above in three places: an error's message
+;;; is rpc-protocol-json's ("parse error", "invalid request: ..."); an "id"
+;;; must be a string, an integer or null (a float or an object is -32600);
+;;; and a handler condition that is not an RPC-ERROR answers -32603
+;;; "internal error", its text only when
+;;; RPC-PROTOCOL-JSON:*EXPOSE-INTERNAL-ERRORS* is true. A response ("result"
+;;; or "error", no "method") is still recognised here and routed to its call
+;;; (or ignored by a server).
+
+(defparameter +default-max-line-bytes+ (* 32 1024 1024)
+  "0.7.0 (#31): the default :MAX-LINE-BYTES.")
+
 (defclass stdio-rpc-transport (rpc-protocol:rpc-transport)
   ((input :initarg :input :initform nil :accessor transport-input)
    (output :initarg :output :initform nil :accessor transport-output)
@@ -270,7 +308,19 @@ answered or CLOSED becomes true; RPC-CALL waits on it.")
    (serve-bindings :initform nil :accessor transport-serve-bindings
                    :documentation "(symbols . values), bound around each handler run: a
 dispatched serve's standard streams and io syntax (0.6.0, 0.6.2), a client's
-io syntax (0.6.2), as the thread that started the transport had them.")))
+io syntax (0.6.2), as the thread that started the transport had them.")
+   (launch-lock :initform (stack-concurrency:make-lock :name "stdio-rpc launch") :reader transport-launch-lock
+                :documentation "0.7.0 (#32): held while the :COMMAND child is launched.")
+   (max-concurrent :initarg :max-concurrent :initform 32 :reader stdio-rpc-transport-max-concurrent
+                   :documentation "0.7.0 (#31): :CONCURRENT runs at most this many requests at once.")
+   (max-line-bytes :initarg :max-line-bytes :initform +default-max-line-bytes+
+                   :reader stdio-rpc-transport-max-line-bytes
+                   :documentation "0.7.0 (#31): the longest line read, in UTF-8 octets, or NIL.")
+   (waiting :initform nil :accessor transport-waiting
+            :documentation "0.7.0, under STATE-LOCK: (kind . message) pairs waiting for a
+request slot (:MAX-CONCURRENT), oldest first.")
+   (waiting-barrier :initform nil :accessor transport-waiting-barrier
+                    :documentation "0.7.0, under STATE-LOCK: true while a barrier request is in WAITING.")))
 
 (defvar *stdio-rpc-request-id* nil
   "The id of the request whose handler runs in this thread, NIL otherwise.")
@@ -328,10 +378,11 @@ holds the pipe. The stream was closed without waiting for EOF.")
        (subtypep class 'stdio-rpc-transport)))
 
 (defun make-stdio-rpc-transport (&key input output command (error-output :interactive)
-                                      env (env-mode :merge) directory
-                                      on-notification on-request (dispatch :reader)
-                                      barrier-methods (class 'stdio-rpc-transport)
-                                      (start-reader t))
+                                   env (env-mode :merge) directory
+                                   on-notification on-request (dispatch :reader)
+                                   barrier-methods (class 'stdio-rpc-transport)
+                                   (start-reader t) (max-concurrent 32)
+                                   (max-line-bytes +default-max-line-bytes+))
   "A transport on INPUT / OUTPUT (default *STANDARD-INPUT* / *STANDARD-OUTPUT*
 when used), or on the pipes of COMMAND launched on first use. ON-NOTIFICATION
 or ON-REQUEST make it a client whose reader thread starts at once. DISPATCH
@@ -341,11 +392,14 @@ or a subclass of it. ENV, ENV-MODE and DIRECTORY (0.4.0): the :COMMAND child's
 environment and working directory, as PROCESS-PROTOCOL:LAUNCH takes them.
 BARRIER-METHODS (0.4.1): method names whose requests are barriers under
 :CONCURRENT (see the header). START-READER (0.5.0) NIL: start nothing here;
-see START-STDIO-RPC-TRANSPORT."
+see START-STDIO-RPC-TRANSPORT. MAX-CONCURRENT and MAX-LINE-BYTES (0.7.0,
+#31): see the header."
   (check-type dispatch (member :reader :serial :concurrent))
   (check-type env-mode (member :merge :replace))
   (check-type class (satisfies %transport-class-p) "STDIO-RPC-TRANSPORT or a subclass (a name or a class)")
   (check-type barrier-methods list)
+  (check-type max-concurrent (integer 1))
+  (check-type max-line-bytes (or null (integer 1)))
   (assert (every #'stringp barrier-methods) (barrier-methods)
           "BARRIER-METHODS must be a list of method name strings, not ~s" barrier-methods)
   (let ((transport (make-instance class
@@ -353,6 +407,8 @@ see START-STDIO-RPC-TRANSPORT."
                                   :error-output error-output :dispatch dispatch
                                   :env env :env-mode env-mode :directory directory
                                   :barrier-methods (copy-list barrier-methods)
+                                  :max-concurrent max-concurrent
+                                  :max-line-bytes max-line-bytes
                                   :on-notification on-notification :on-request on-request)))
     ;; With :COMMAND the child is launched on first use, and the reader
     ;; starts right after the launch (%ENSURE-IO).
@@ -381,31 +437,35 @@ the header. → TRANSPORT."
 
 (defun %ensure-io (transport)
   "→ (values input output), the streams the transport uses now. Launches
-:COMMAND on first use (and starts the reader when a handler is given).
+:COMMAND on first use (and starts the reader when a handler is given), under
+LAUNCH-LOCK, so overlapping first calls launch it once (0.7.0, #32).
 Runs in the caller's thread: *STANDARD-INPUT* / *STANDARD-OUTPUT* are
 resolved here, since a new thread does not see the caller's bindings.
 The defaulted standard streams are never stored in the slots, so
 CLOSE-STDIO-RPC-TRANSPORT never closes them."
   (when (and (transport-command transport)
              (null (transport-process transport)))
-    (when (transport-closed-by-user transport)
-      (%peer-closed "the transport was closed"))
-    (unless process-protocol:*process-backend*
-      (error 'rpc-protocol:rpc-error
-             :message "*process-backend* is nil — load process-backend-uiop"
-             :code rpc-protocol:+internal-error+))
-    (let ((handle (apply #'process-protocol:launch (transport-command transport)
-                         :error-output (transport-error-output transport)
-                         (append (when (transport-env transport)
-                                   (list :env (transport-env transport)
-                                         :env-mode (transport-env-mode transport)))
-                                 (when (transport-directory transport)
-                                   (list :directory (transport-directory transport)))))))
-      (setf (transport-process transport) handle
-            (transport-input transport) (process-protocol:stdout handle)
-            (transport-output transport) (process-protocol:stdin handle))
-      (when (%has-handler-p transport)
-        (%ensure-reader transport (transport-input transport) (transport-output transport)))))
+    (stack-concurrency:with-lock ((transport-launch-lock transport))
+      (when (null (transport-process transport))
+        (when (transport-closed-by-user transport)
+          (%peer-closed "the transport was closed"))
+        (unless process-protocol:*process-backend*
+          (error 'rpc-protocol:rpc-error
+                 :message "*process-backend* is nil — load process-backend-uiop"
+                 :code rpc-protocol:+internal-error+))
+        (let ((handle (apply #'process-protocol:launch (transport-command transport)
+                             :error-output (transport-error-output transport)
+                             (append (when (transport-env transport)
+                                       (list :env (transport-env transport)
+                                             :env-mode (transport-env-mode transport)))
+                                     (when (transport-directory transport)
+                                       (list :directory (transport-directory transport)))))))
+          ;; The streams first: a caller that sees the process sees its pipes.
+          (setf (transport-input transport) (process-protocol:stdout handle)
+                (transport-output transport) (process-protocol:stdin handle)
+                (transport-process transport) handle)
+          (when (%has-handler-p transport)
+            (%ensure-reader transport (transport-input transport) (transport-output transport)))))))
   (values (or (transport-input transport) *standard-input*)
           (or (transport-output transport) *standard-output*)))
 
@@ -418,95 +478,124 @@ CLOSE-STDIO-RPC-TRANSPORT never closes them."
         (stack-concurrency:with-lock ((transport-write-lock transport)) (emit))
         (emit))))
 
-(defun %raise-rpc (msg)
-  (let ((err (gethash "error" msg)))
-    (if err
-        (error 'rpc-protocol:rpc-error
-               :code (or (and (hash-table-p err) (gethash "code" err))
-                         rpc-protocol:+internal-error+)
-               :message (and (hash-table-p err) (gethash "message" err))
-               :data (and (hash-table-p err) (gethash "data" err)))
-        (gethash "result" msg))))
-
 ;;; Messages, shared by the server loop and the client's reader.
 
 (defun %key-p (msg key)
   (nth-value 1 (gethash key msg)))
 
-(defun %classify (msg)
-  "→ :INVALID, :RESPONSE, :REQUEST or :NOTIFICATION for a decoded message.
-A response is checked before the envelope: it has no \"method\"."
-  (cond ((not (hash-table-p msg)) :invalid)
-        ((and (or (%key-p msg "result") (%key-p msg "error"))
-              (not (%key-p msg "method")))
-         :response)
-        ((not (and (equal "2.0" (gethash "jsonrpc" msg))
-                   (stringp (gethash "method" msg))))
-         :invalid)
-        ((%key-p msg "id") :request)
-        (t :notification)))
+(defun %response-p (msg)
+  "MSG (decoded) is a response: \"result\" or \"error\", and no \"method\". It goes
+to the waiting call; RPC-PROTOCOL-JSON:CLASSIFY-REQUEST checks requests only."
+  (and (hash-table-p msg)
+       (or (%key-p msg "result") (%key-p msg "error"))
+       (not (%key-p msg "method"))))
 
-(defun %invalid-request (msg)
-  "The -32600 wire answer for MSG: its id when that is a number or a string,
-else JSON null (:NULL; NIL would encode as false, #17)."
-  (let ((id (and (hash-table-p msg) (gethash "id" msg))))
-    (rpc-protocol:encode-error-response
-     rpc-protocol:+invalid-request+ "Invalid Request"
-     :id (if (or (realp id) (stringp id)) id :null))))
+(defun %mark-responses (items decoded)
+  "The (KIND VALUE) batch ITEMS of CLASSIFY-REQUEST, with each refused element
+that DECODED (the batch, decoded) shows to be a response as (:RESPONSE message)."
+  (if (and (find :error items :key #'first)
+           (vectorp decoded) (not (stringp decoded))
+           (= (length decoded) (length items)))
+      (loop for item in items
+            for msg across decoded
+            collect (if (and (eq (first item) :error) (%response-p msg))
+                        (list :response msg)
+                        item))
+      items))
+
+(defun %classify-line (line)
+  "LINE → (values KIND VALUE CODE) of RPC-PROTOCOL-JSON:CLASSIFY-REQUEST (batches,
+any params), except a response: (values :RESPONSE message), or (:RESPONSE
+message) as a batch item. Only a refused line is decoded a second time."
+  (multiple-value-bind (kind value code) (rpc-protocol-json:classify-request line)
+    (cond
+      ((and (eq kind :error) (eql code rpc-protocol:+invalid-request+))
+       (let ((msg (ignore-errors (rpc-protocol:decode-message line))))
+         (if (%response-p msg)
+             (values :response msg nil)
+             (values kind value code))))
+      ((and (eq kind :batch) (find :error value :key #'first))
+       (values kind
+               (%mark-responses value (ignore-errors (rpc-protocol:decode-message line)))
+               nil))
+      (t (values kind value code)))))
 
 (defun %answer (handler msg)
   "Call HANDLER on the request or notification MSG. → the wire answer, or NIL
-for a notification. RPC-ERROR → its code, message and data; any other
-SERIOUS-CONDITION (an ERROR, or 0.6.0 a STORAGE-CONDITION such as stack or
-heap exhaustion) → -32603 with the condition's text (the header's answer
-table)."
+for a notification. Any SERIOUS-CONDITION (an ERROR, or 0.6.0 a
+STORAGE-CONDITION such as stack or heap exhaustion) →
+RPC-PROTOCOL-JSON:ENCODE-CONDITION-RESPONSE (0.7.0): an RPC-ERROR keeps its
+code, message and data, anything else is -32603 \"internal error\"."
   (multiple-value-bind (id has-id) (gethash "id" msg)
-    (flet ((fail (code text &optional data)
-             (and has-id
-                  (rpc-protocol:encode-error-response code text :id id :data data))))
-      (handler-case
-          (let ((result (let ((*stdio-rpc-request-id* (and has-id id)))
-                          (funcall handler (gethash "method" msg) (gethash "params" msg)))))
-            (and has-id (rpc-protocol:encode-response result :id id)))
-        (rpc-protocol:rpc-error (c)
-          (fail (rpc-protocol:rpc-error-code c)
-                (or (rpc-protocol:rpc-error-message c) "rpc error")
-                (rpc-protocol:rpc-error-data c)))
-        (serious-condition (c)
-          (fail rpc-protocol:+internal-error+
-                (or (ignore-errors (princ-to-string c))
-                    (string (type-of c)))))))))
+    (handler-case
+        (let ((result (let ((*stdio-rpc-request-id* (and has-id id)))
+                        (funcall handler (gethash "method" msg) (gethash "params" msg)))))
+          (and has-id (rpc-protocol:encode-response result :id id)))
+      (serious-condition (c)
+        (and has-id (rpc-protocol-json:encode-condition-response c :id id))))))
 
-(defun %serve-one (handler msg)
-  "One object (or batch element) on the server. → a wire string or NIL."
-  (ecase (%classify msg)
-    (:invalid (%invalid-request msg))
-    (:response nil)
-    ((:request :notification) (%answer handler msg))))
+(defun %serve-item (handler item)
+  "One classified (KIND VALUE) batch item on the server. → a wire string or NIL."
+  (destructuring-bind (kind value) item
+    (ecase kind
+      (:error value)
+      (:response nil)
+      ((:request :notification) (%answer handler value)))))
 
 (defun %blank-line-p (line)
   (every (lambda (c) (member c '(#\Space #\Tab #\Return #\Page))) line))
-
-(defun %parse-error ()
-  (rpc-protocol:encode-error-response rpc-protocol:+parse-error+ "Parse error" :id :null))
 
 (defun %serve-line (handler line &optional truncated)
   "The server's answer to one input LINE: a wire string, or NIL. TRUNCATED:
 the line was cut short by EOF (0.3.1: no -32700 for it)."
   (when (%blank-line-p line)
     (return-from %serve-line nil))
-  (let ((msg (handler-case (rpc-protocol:decode-message line)
-               (error ()
-                 (return-from %serve-line
-                   (and (not truncated) (%parse-error)))))))
-    (cond ((hash-table-p msg) (%serve-one handler msg))
-          ((and (vectorp msg) (not (stringp msg)))
-           (if (zerop (length msg))
-               (%invalid-request nil)
-               (let ((answers (remove nil (map 'list (lambda (e) (%serve-one handler e)) msg))))
-                 (and answers (format nil "[~{~a~^,~}]" answers)))))
-          ;; numbers, strings, true / false / null (NIL may also be an empty array)
-          (t (%invalid-request nil)))))
+  (multiple-value-bind (kind value code) (%classify-line line)
+    (ecase kind
+      (:error (and (not (and truncated (eql code rpc-protocol:+parse-error+))) value))
+      (:response nil)
+      ((:request :notification) (%answer handler value))
+      (:batch
+       (let ((answers (remove nil (mapcar (lambda (item) (%serve-item handler item)) value))))
+         (and answers (format nil "[~{~a~^,~}]" answers)))))))
+
+(defun %line-too-long (max-bytes)
+  "0.7.0 (#31): the -32700 answer to a line longer than MAX-BYTES octets."
+  (rpc-protocol:encode-error-response
+   rpc-protocol:+parse-error+
+   (format nil "parse error: line longer than ~d octets" max-bytes)
+   :id :null))
+
+(declaim (inline %utf-8-octets))
+(defun %utf-8-octets (char)
+  (let ((code (char-code char)))
+    (cond ((< code #x80) 1) ((< code #x800) 2) ((< code #x10000) 3) (t 4))))
+
+(defun %read-line-bounded (stream max-bytes)
+  "0.7.0 (#31): READ-LINE of STREAM that stops at MAX-BYTES UTF-8 octets (NIL:
+no limit). → (values LINE MISSING-NEWLINE-P), :EOF at end of input, or :TOO-LONG
+once the line passed MAX-BYTES; its rest is then still in STREAM."
+  (if (null max-bytes)
+      (read-line stream nil :eof)
+      (let ((buffer (make-array 160 :element-type 'character :adjustable t :fill-pointer 0))
+            (octets 0))
+        (loop
+          (let ((c (read-char stream nil nil)))
+            (cond ((null c)
+                   (return (if (zerop (fill-pointer buffer))
+                               :eof
+                               (values (coerce buffer 'simple-string) t))))
+                  ((char= c #\Newline)
+                   (return (values (coerce buffer 'simple-string) nil)))
+                  ((> (incf octets (%utf-8-octets c)) max-bytes)
+                   (return :too-long))
+                  (t (vector-push-extend c buffer))))))))
+
+(defun %skip-line (stream)
+  "Read and drop STREAM up to and including the next LF. → NIL at end of input."
+  (loop for c = (read-char stream nil nil)
+        do (cond ((null c) (return nil))
+                 ((char= c #\Newline) (return t)))))
 
 ;;; Client: pending calls and the reader thread.
 
@@ -563,7 +652,8 @@ batch's answer. A serving transport's RPC-SERVE handler comes first."
              (%write-answer transport output wire))))
         (:batch
          ;; 0.6.0: a server's batch is answered as one line, as the :READER loop does.
-         (let ((answers (remove nil (map 'list (lambda (e) (%serve-one serve-handler e)) msg))))
+         ;; 0.7.0: MSG is the classified (KIND VALUE) items.
+         (let ((answers (remove nil (mapcar (lambda (item) (%serve-item serve-handler item)) msg))))
            (when answers
              (%write-answer transport output (format nil "[~{~a~^,~}]" answers)))))))))
 
@@ -597,23 +687,29 @@ releases what it held to this thread). A taken item counts as ACTIVE until
       (loop
         (cond ((transport-closed-by-user transport)
                (setf (transport-queue transport) nil
-                     (transport-queue-tail transport) nil)
+                     (transport-queue-tail transport) nil
+                     (transport-waiting transport) nil
+                     (transport-waiting-barrier transport) nil)
                (return nil))
               ((transport-queue transport)
                (incf (transport-active transport))
                (return (pop (transport-queue transport))))
               ((and (transport-closed transport)
                     (not (transport-barrier-active transport))
-                    (null (transport-held transport)))
+                    (null (transport-held transport))
+                    ;; 0.7.0: a waiting request may still send notifications here
+                    (null (transport-waiting transport)))
                (return nil)))
         (stack-concurrency:condition-wait cv lock)))))
 
-(defun %done (transport &optional thread)
-  "A handler off the reader thread finished (THREAD: a request worker)."
+(defun %done (transport &optional thread output)
+  "A handler off the reader thread finished (THREAD: a request worker, whose
+slot goes to the next waiting request, 0.7.0)."
   (stack-concurrency:with-lock ((transport-state-lock transport))
     (decf (transport-active transport))
     (when thread
-      (setf (transport-workers transport) (delete thread (transport-workers transport))))
+      (setf (transport-workers transport) (delete thread (transport-workers transport)))
+      (%start-waiting-locked transport output))
     (stack-concurrency:condition-broadcast (transport-state-cv transport))))
 
 (defun %dispatcher-loop (transport output)
@@ -648,7 +744,7 @@ worker releases them."
                  ;; the barrier goes now, before this worker counts as done.
                  (when barrier
                    (%release-held transport output))
-                 (%done transport (stack-concurrency:current-thread))))
+                 (%done transport (stack-concurrency:current-thread) output)))
              :name "stdio-rpc request"))
       (push thread (transport-workers transport)))))
 
@@ -664,27 +760,64 @@ worker releases them."
 (defun %dispatch-concurrent-locked (transport output kind msg)
   ":CONCURRENT, STATE-LOCK held: the request (or server batch) MSG to a thread
 of its own, the notification MSG to the dispatcher, or MSG held behind the
-barrier that runs."
+barrier that runs. 0.7.0 (#31): a request over :MAX-CONCURRENT, or read while
+others wait, waits in WAITING; so does everything read while a barrier waits."
   (cond ((transport-closed-by-user transport) nil)
         ((transport-barrier-active transport)
          (setf (transport-held transport)
                (nconc (transport-held transport) (list (cons kind msg)))))
+        ((or (transport-waiting-barrier transport)
+             (and (member kind '(:request :batch))
+                  (or (transport-waiting transport)
+                      (>= (length (transport-workers transport))
+                          (stdio-rpc-transport-max-concurrent transport)))))
+         (when (%barrier-request-p transport kind msg)
+           (setf (transport-waiting-barrier transport) t))
+         (setf (transport-waiting transport)
+               (nconc (transport-waiting transport) (list (cons kind msg)))))
         ((member kind '(:request :batch))
          (%spawn-request-locked transport output kind msg
                                 (%barrier-request-p transport kind msg)))
         (t (%enqueue-locked transport kind msg))))
 
+(defun %start-waiting-locked (transport output)
+  "0.7.0 (#31), STATE-LOCK held: start what waits in WAITING, oldest first,
+while a request slot is free and no barrier runs."
+  (if (transport-closed-by-user transport)
+      (setf (transport-waiting transport) nil
+            (transport-waiting-barrier transport) nil)
+      (loop while (and (transport-waiting transport)
+                       (not (transport-barrier-active transport))
+                       (or (not (member (car (first (transport-waiting transport)))
+                                        '(:request :batch)))
+                           (< (length (transport-workers transport))
+                              (stdio-rpc-transport-max-concurrent transport))))
+            do (destructuring-bind (kind . msg) (pop (transport-waiting transport))
+                 (let ((barrier (%barrier-request-p transport kind msg)))
+                   (when barrier
+                     (setf (transport-waiting-barrier transport)
+                           (and (find-if (lambda (item)
+                                           (%barrier-request-p transport (car item) (cdr item)))
+                                         (transport-waiting transport))
+                                t)))
+                   (if (member kind '(:request :batch))
+                       (%spawn-request-locked transport output kind msg barrier)
+                       (%enqueue-locked transport kind msg)))))))
+
 (defun %release-held (transport output)
-  "A barrier's answer is out: dispatch the messages held behind it, oldest
+  "A barrier's answer is out: start what waits for a slot (read before what was
+held, 0.7.0), then dispatch the messages held behind the barrier, oldest
 first, until one of them is a barrier again (it holds the rest)."
   (stack-concurrency:with-lock ((transport-state-lock transport))
     (setf (transport-barrier-active transport) nil)
     (if (transport-closed-by-user transport)
         (setf (transport-held transport) nil)
-        (loop while (and (transport-held transport)
-                         (not (transport-barrier-active transport)))
-              do (destructuring-bind (kind . msg) (pop (transport-held transport))
-                   (%dispatch-concurrent-locked transport output kind msg))))
+        (progn
+          (%start-waiting-locked transport output)
+          (loop while (and (transport-held transport)
+                           (not (transport-barrier-active transport)))
+                do (destructuring-bind (kind . msg) (pop (transport-held transport))
+                     (%dispatch-concurrent-locked transport output kind msg)))))
     (stack-concurrency:condition-broadcast (transport-state-cv transport))))
 
 (defun %serves-p (transport)
@@ -701,48 +834,52 @@ it dispatched (0.6.0)."
     (:concurrent (stack-concurrency:with-lock ((transport-state-lock transport))
                    (%dispatch-concurrent-locked transport output kind msg)))))
 
-(defun %route-message (transport output msg)
-  "Route one decoded object (or batch element) read by the client's reader.
-→ the -32600 wire answer when MSG is not a valid envelope and the transport
-serves (has ON-REQUEST, or a dispatched RPC-SERVE runs it), else NIL (0.3.1)."
-  (let ((kind (%classify msg)))
+(defun %route-item (transport output item)
+  "Route one classified (KIND VALUE) batch item read by the client's reader.
+→ its -32600 wire answer when it was refused and the transport serves (has
+ON-REQUEST, or a dispatched RPC-SERVE runs it), else NIL (0.3.1)."
+  (destructuring-bind (kind value) item
     (ecase kind
-      (:response (%route-response transport msg) nil)
-      (:invalid (and (%serves-p transport)
-                     (%invalid-request msg)))
+      (:response (%route-response transport value) nil)
+      (:error (and (%serves-p transport) value))
       ((:notification :request)
-       (%dispatch-off-reader transport output kind msg)
+       (%dispatch-off-reader transport output kind value)
        nil))))
 
 (defun %route-line (transport output line &optional truncated)
   "Route one line read by the client's reader (see the header). TRUNCATED:
-the line was cut short by EOF."
+the line was cut short by EOF. A response is decoded once and routed; any
+other line goes through RPC-PROTOCOL-JSON:CLASSIFY-REQUEST (0.7.0)."
   (when (%blank-line-p line)
     (return-from %route-line nil))
-  (let* ((serves (%serves-p transport))
-         (wire
-           (let ((msg (handler-case (rpc-protocol:decode-message line)
-                        (error ()
-                          ;; 0.3.1: a peer that serves answers -32700.
-                          (return-from %route-line
-                            (when (and serves (not truncated))
-                              (%write-answer transport output (%parse-error))))))))
-             (cond ((hash-table-p msg) (%route-message transport output msg))
-                   ((and (vectorp msg) (not (stringp msg)))
-                    (cond ((zerop (length msg))
-                           (and serves (%invalid-request nil)))
-                          ;; 0.6.0: a dispatched server answers a batch as one line.
-                          ((transport-serve-handler transport)
-                           (%dispatch-off-reader transport output :batch msg)
-                           nil)
-                          (t
-                           (let ((answers (remove nil (map 'list (lambda (e) (%route-message transport output e))
-                                                           msg))))
-                             (and answers (format nil "[~{~a~^,~}]" answers))))))
-                   ;; numbers, strings, true / false / null
-                   (t (and serves (%invalid-request nil)))))))
-    (when wire
-      (%write-answer transport output wire))))
+  (let ((decoded (handler-case (rpc-protocol:decode-message line)
+                   (error () '%not-json))))
+    (when (%response-p decoded)
+      (%route-response transport decoded)
+      (return-from %route-line nil))
+    (let* ((serves (%serves-p transport))
+           (wire
+             (multiple-value-bind (kind value code) (rpc-protocol-json:classify-request line)
+               (ecase kind
+                 ;; 0.3.1: a peer that serves answers; never -32700 for a cut line.
+                 (:error (and serves
+                              (not (and truncated (eql code rpc-protocol:+parse-error+)))
+                              value))
+                 ((:request :notification)
+                  (%dispatch-off-reader transport output kind value)
+                  nil)
+                 (:batch
+                  (let ((items (%mark-responses value decoded)))
+                    (if (transport-serve-handler transport)
+                        ;; 0.6.0: a dispatched server answers a batch as one line.
+                        (progn (%dispatch-off-reader transport output :batch items)
+                          nil)
+                        (let ((answers (remove nil (mapcar (lambda (item)
+                                                             (%route-item transport output item))
+                                                           items))))
+                          (and answers (format nil "[~{~a~^,~}]" answers))))))))))
+      (when wire
+        (%write-answer transport output wire)))))
 
 (defun %write-answer (transport output wire)
   "Write WIRE under the write lock. A peer that went away cannot be answered;
@@ -757,11 +894,18 @@ the answer is dropped."
          ;; error) is the peer closing: nothing escapes the thread function,
          ;; so the reader never reaches the debugger.
          (handler-case
-             (loop
-               (multiple-value-bind (line truncated) (read-line input nil :eof)
-                 (when (eq line :eof) (return))
-                 (handler-case (%route-line transport output line truncated)
-                   (serious-condition () nil))))
+             (let ((max-bytes (stdio-rpc-transport-max-line-bytes transport)))
+               (loop
+                 (multiple-value-bind (line truncated) (%read-line-bounded input max-bytes)
+                   (case line
+                     (:eof (return))
+                     (:too-long
+                      ;; 0.7.0 (#31): answered now, the rest skipped.
+                      (when (%serves-p transport)
+                        (%write-answer transport output (%line-too-long max-bytes)))
+                      (unless (%skip-line input) (return)))
+                     (t (handler-case (%route-line transport output line truncated)
+                          (serious-condition () nil)))))))
            (serious-condition () nil))
       (%mark-closed transport))))
 
@@ -797,7 +941,9 @@ NIL when TIMEOUT seconds passed first."
                    (or (transport-closed-by-user transport)
                        (and (null (transport-queue transport))
                             ;; 0.4.1: held behind a barrier
-                            (null (transport-held transport)))))
+                            (and (null (transport-held transport))
+                                 ;; 0.7.0: waiting for a request slot
+                                 (null (transport-waiting transport))))))
           (return t))
         (if deadline
             (let ((remaining (/ (- deadline (get-internal-real-time))
@@ -849,7 +995,7 @@ TIMEOUT seconds pass. → :DONE, :CLOSED or :TIMEOUT."
                  (%write-json-line out (rpc-protocol:encode-request method params :id id) transport)
                (stream-error (e) (%peer-closed (princ-to-string e))))
              (ecase (%await transport cell timeout)
-               (:done (%raise-rpc (%cell-message cell)))
+               (:done (rpc-protocol-json:response-result (%cell-message cell)))
                (:closed (%peer-closed))
                (:timeout
                 (error 'stdio-rpc-timeout
@@ -932,12 +1078,19 @@ transport made without :DISPATCH) answers one line at a time on this thread;
       (setf (slot-value transport 'dispatch) dispatch)
       (return-from rpc-protocol:backend-rpc-serve
         (%serve-dispatched transport handler in out)))
-    (loop
-      (multiple-value-bind (line truncated) (read-line in nil :eof)
-        (when (eq line :eof) (return))
-        (let ((wire (%serve-line handler line truncated)))
-          (when wire
-            (%write-json-line out wire transport))))))
+    (let ((max-bytes (stdio-rpc-transport-max-line-bytes transport)))
+      (loop
+        (multiple-value-bind (line truncated) (%read-line-bounded in max-bytes)
+          (case line
+            (:eof (return))
+            (:too-long
+             ;; 0.7.0 (#31)
+             (%write-json-line out (%line-too-long max-bytes) transport)
+             (unless (%skip-line in) (return)))
+            (t
+             (let ((wire (%serve-line handler line truncated)))
+               (when wire
+                 (%write-json-line out wire transport)))))))))
   transport)
 
 ;;; Close.
