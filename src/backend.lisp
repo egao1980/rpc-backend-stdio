@@ -343,17 +343,15 @@ on the thread that started them (see the header).")
   "The launched child's process handle (:COMMAND), or NIL."
   (transport-process transport))
 
-(define-condition stdio-rpc-timeout (rpc-protocol:rpc-error)
+(define-condition stdio-rpc-timeout (rpc-protocol:rpc-timeout)
   ((method :initarg :method :initform nil :reader stdio-rpc-timeout-method)
    (seconds :initarg :seconds :initform nil :reader stdio-rpc-timeout-seconds))
-  (:default-initargs :code rpc-protocol:+internal-error+)
   (:documentation "RPC-CALL :TIMEOUT passed with no response.")
   (:report (lambda (c s)
              (format s "stdio RPC call ~s timed out after ~a s"
                      (stdio-rpc-timeout-method c) (stdio-rpc-timeout-seconds c)))))
 
-(define-condition stdio-rpc-peer-closed (rpc-protocol:rpc-error) ()
-  (:default-initargs :code rpc-protocol:+internal-error+)
+(define-condition stdio-rpc-peer-closed (rpc-protocol:rpc-transport-error) ()
   (:documentation "0.3.2 (#16): the peer closed (EOF or a failed read / write on the
 streams) or the transport was closed, so an RPC-CALL cannot be answered. An
 RPC-ERROR with code -32603 and the message \"stdio RPC peer closed …\", as
