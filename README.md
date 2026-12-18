@@ -177,3 +177,11 @@ goes on.
   `invalid request: …`); an `id` must be a string, an integer or null; a
   handler condition other than `rpc-error` answers -32603 `internal error`,
   its text only with `rpc-protocol-json:*expose-internal-errors*`.
+
+### 0.8.0
+
+Catch `rpc-protocol:rpc-timeout` for a missed deadline and
+`rpc-protocol:rpc-transport-error` for other connection failures.
+The stdio conditions `stdio-rpc-timeout` and `stdio-rpc-peer-closed`
+inherit from these types and keep their existing reports and readers.
+Errors returned by the peer still reach `rpc-protocol:rpc-error`.

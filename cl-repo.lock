@@ -54,11 +54,12 @@
  (:system "rove" :version "0.13.6" :index-digest
   "sha256:908283ddc457ad9140ae3b8aef3b29911dcfb51ac734cc500cdd0f6bc8cf138f"
   :registry "https://ghcr.io")
- (:system "rpc-protocol" :version "0.2.0" :index-digest
-  "sha256:2c9f74f29eb6e81b78fe5a3d4197fed76b5ed56b2522e964090b9002f1962385"
-  :registry "https://ghcr.io")
- (:system "rpc-protocol-json" :version "0.1.2" :index-digest
-  "sha256:3ee5c2cdd1176168bbc471ba52d7ae1d102eb2488359dfcfe21d1b6cb5459af5"
+ (:system "rpc-protocol" :version "0.4.0" :index-digest
+  "sha256:5fb8f67f052bec8254b80c55fa969de97d9c221e28e9ddfde031216bb0217c7b"
+  :registry "https://ghcr.io" :source-digest
+  "sha256:80d63fdfacedf650ebb4c0a8d908db0124d042495fcce22557195eb1b8f06d66")
+ (:system "rpc-protocol-json" :version "0.2.0" :index-digest
+  "sha256:1d05910c24e0f3f3c662873e33b8a704036cc8dc72c026bf1a652ce622431c6c"
   :registry "https://ghcr.io")
  (:system "serdes-protocol" :version "0.4.2" :index-digest
   "sha256:8901327e88e59783366ba19675220104d792f5e05f81e70e24dfc41e4e05e53e"
@@ -78,4 +79,4 @@
 ;;; the project files this lock was resolved from
 (:inputs
  (("rpc-backend-stdio.asd"
-   "sha256:57c45521cfc32c02a36826e0576f7b323422a3bf26155670df8152fc50e83fe2")))
+   "sha256:06d351b709800d86a643ef70d302003d43414380e0ad247461648a6681197456")))
