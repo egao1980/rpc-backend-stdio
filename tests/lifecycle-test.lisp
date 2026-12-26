@@ -160,3 +160,141 @@
             (ok (equal '("also") (map 'list (lambda (m) (gethash "result" m)) batch))
                 "the rest of the batch is answered as one line")
             (ok (null batch)))))))
+
+;;; #44: what fails without the peer or the caller seeing why leaves a log line.
+
+(defclass %recording-backend (stack-log:log-backend)
+  ((records :initform '() :accessor %records)
+   (lock :initform (stack-concurrency:make-lock) :reader %records-lock)))
+
+(defmethod stack-log:backend-log ((backend %recording-backend) level logger-name message
+                                  &key fields layout format)
+  (declare (ignore logger-name layout format))
+  (stack-concurrency:with-lock ((%records-lock backend))
+    (push (list* level message fields) (%records backend))))
+
+(defclass %broken-backend (stack-log:log-backend) ())
+
+(defmethod stack-log:backend-log ((backend %broken-backend) level logger-name message
+                                  &key fields layout format)
+  (declare (ignore level logger-name message fields layout format))
+  (error "the sink is full"))
+
+(deffixture log-records ()
+  "A function → the records so far, oldest first: (level message . plist)."
+  (let ((backend (make-instance '%recording-backend))
+        (old-backend stack-log:*log-backend*)
+        (old-level stack-log:*log-level*))
+    ;; Global values: the lines come from the transport's own threads.
+    (setf stack-log:*log-backend* backend
+          stack-log:*log-level* :debug)
+    (yield (lambda ()
+             (stack-concurrency:with-lock ((%records-lock backend))
+               (reverse (%records backend)))))
+    (setf stack-log:*log-backend* old-backend
+          stack-log:*log-level* old-level)))
+
+(defun %records-at (records level)
+  (remove level (funcall records) :key #'first :test-not #'eq))
+
+(defun %one-record (records level)
+  "The only record at LEVEL once there is one, else NIL."
+  (%wait-until (lambda () (%records-at records level)) :timeout 5)
+  (let ((found (%records-at records level)))
+    (and (= 1 (length found)) (first found))))
+
+(defun %field (record name)
+  (getf (cddr record) name))
+
+(deftest-parametrize failing-handlers-leave-one-record
+    ((dispatch) (:reader) (:serial) (:concurrent))
+  (with-fixture (records log-records)
+    (with-served (tx peer-in peer-out #'%echo-handler :dispatch dispatch)
+      (%peer-send peer-out (rpc-protocol:encode-request "boom" nil :id 7))
+      (ok (eql rpc-protocol:+internal-error+ (%error-code (%message-within peer-in 5)))))
+    (let ((record (%one-record records :error)))
+      (ok (equal "boom" (%field record :method)))
+      (ok (eql 7 (%field record :id)))
+      (ok (search "simple-error" (string-downcase (%field record :condition))))))
+  (with-fixture (records log-records)
+    (with-served (tx peer-in peer-out #'%echo-handler :dispatch dispatch)
+      (%peer-send peer-out (rpc-protocol:encode-notification "boom" nil)))
+    (let ((record (%one-record records :error)))
+      (ok (equal "boom" (%field record :method)))
+      (ok (null (%field record :id))))))
+
+(deftest an-rpc-error-answer-is-no-failure
+  (with-fixture (records log-records)
+    (with-served (tx peer-in peer-out #'%echo-handler)
+      (%peer-send peer-out (rpc-protocol:encode-request "nope" nil :id 1))
+      (ok (eql rpc-protocol:+method-not-found+ (%error-code (%message-within peer-in 5)))))
+    (ok (null (%records-at records :error)))
+    (ok (= 1 (count "nope" (%records-at records :debug)
+                    :key (lambda (r) (%field r :method)) :test #'equal)))))
+
+(deftest-parametrize refused-lines-leave-a-record-without-their-text
+    ((line code)
+     ("{s3cret" rpc-protocol:+parse-error+)
+     ("{\"s3cret\":1}" rpc-protocol:+invalid-request+)
+     ("[{\"s3cret\":1}]" rpc-protocol:+invalid-request+))
+  (flet ((check (records)
+           (let ((record (%one-record records :warn)))
+             (ok (eql code (%field record :code)))
+             (ng (search "s3cret" (prin1-to-string record))))))
+    (with-fixture (records log-records)
+      (with-raw-peer (client peer-in peer-out :on-notification #'%echo-handler)
+        (%peer-send peer-out line)
+        (check records)))
+    (dolist (dispatch '(:reader :concurrent))
+      (with-fixture (records log-records)
+        (with-served (tx peer-in peer-out #'%echo-handler :dispatch dispatch)
+          (%peer-send peer-out line)
+          (check records))))))
+
+(deftest a-late-response-is-a-debug-record
+  (with-fixture (records log-records)
+    (with-raw-peer (client peer-in peer-out :on-notification #'%echo-handler)
+      (%peer-send peer-out (%response 99 "late"))
+      (ok (%wait-until (lambda () (find 99 (%records-at records :debug)
+                                        :key (lambda (r) (%field r :id))))
+                       :timeout 5)))))
+
+(defclass %failing-input (trivial-gray-streams:fundamental-character-input-stream) ())
+
+(defmethod trivial-gray-streams:stream-read-char ((stream %failing-input))
+  (error "bad octets"))
+
+(deftest a-read-failure-leaves-a-record
+  (with-fixture (records log-records)
+    (let ((client (rpc-backend-stdio:make-stdio-rpc-transport
+                   :input (make-instance '%failing-input)
+                   :output (make-string-output-stream) :on-notification #'%echo-handler)))
+      (ok (search "bad octets" (%field (%one-record records :warn) :condition)))
+      (rpc-backend-stdio:close-stdio-rpc-transport client))))
+
+(deftest an-unwritten-answer-leaves-a-record
+  (with-fixture (records log-records)
+    (multiple-value-bind (peer-in s-out) (rpc-backend-stdio:make-stdio-pipe)
+      (close peer-in)
+      (rpc-protocol:rpc-serve
+       #'%echo-handler
+       :transport (rpc-backend-stdio:make-stdio-rpc-transport
+                   :input (make-string-input-stream
+                           (format nil "~a~%" (rpc-protocol:encode-request "echo" 1 :id 5)))
+                   :output s-out)))
+    (ok (%field (%one-record records :warn) :condition))))
+
+(deftest an-ordinary-close-is-silent
+  (with-fixture (records log-records)
+    (with-raw-peer (client peer-in peer-out :on-notification #'%echo-handler)
+      (ok (null (%records-at records :warn))))
+    (ok (null (%records-at records :warn)))
+    (ok (null (%records-at records :error)))))
+
+(deftest a-broken-log-sink-does-not-stop-the-server
+  (with-fixture (records log-records)
+    (declare (ignorable records))
+    (setf stack-log:*log-backend* (make-instance '%broken-backend))
+    (with-served (tx peer-in peer-out #'%echo-handler)
+      (%peer-send peer-out (rpc-protocol:encode-request "boom" nil :id 1))
+      (ok (eql rpc-protocol:+internal-error+ (%error-code (%message-within peer-in 5)))))))
