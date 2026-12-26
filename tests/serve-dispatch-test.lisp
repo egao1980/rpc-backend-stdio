@@ -6,21 +6,8 @@
 ;;; that serializes fails a test instead of hanging the suite.
 
 (defmacro with-serving ((peer-in peer-out handler &rest keys) &body body)
-  "Run RPC-SERVE HANDLER on a thread over a pipe pair; KEYS go to
-MAKE-STDIO-RPC-TRANSPORT (e.g. :DISPATCH). The peer writes requests to
-PEER-OUT and reads the answers from PEER-IN. → BODY's values; the peer's
-EOF ends the loop."
-  (let ((s-in (gensym)) (s-out (gensym)) (tx (gensym)) (thread (gensym)))
-    `(multiple-value-bind (,s-in ,peer-out) (rpc-backend-stdio:make-stdio-pipe)
-       (multiple-value-bind (,peer-in ,s-out) (rpc-backend-stdio:make-stdio-pipe)
-         (let* ((,tx (rpc-backend-stdio:make-stdio-rpc-transport :input ,s-in :output ,s-out ,@keys))
-                (,thread (stack-concurrency:make-thread (lambda ()
-                                                          (handler-case (rpc-protocol:rpc-serve ,handler :transport ,tx)
-                                                            (serious-condition () :escaped)))
-                                          :name "serve-dispatch-test serve")))
-           (unwind-protect (progn ,@body)
-             (ignore-errors (close ,peer-out))
-             (%join ,thread 10)))))))
+  "WITH-SERVED for a HANDLER that does not need the transport."
+  `(with-served (,(gensym "TX") ,peer-in ,peer-out ,handler ,@keys) ,@body))
 
 (defun %deep (n)
   (declare (optimize (debug 2)) (notinline %deep))
@@ -190,20 +177,24 @@ SECONDS; → T when opened."
           (ignore-errors (close peer-out))
           (%join thread 10))))))
 
+(defun %answer-to (id answers)
+  "The answer with ID, or an empty object: a missing one fails an assertion."
+  (or (find id answers :key (lambda (m) (gethash "id" m)) :test #'equal) (%obj)))
+
 (deftest-parametrize serve-answers-stack-exhaustion
     ((dispatch)
      (:reader)
      (:serial)
      (:concurrent))
   (%unless-ecl-stack-overflow
-   (with-serving (peer-in peer-out #'%exhausting-handler :dispatch dispatch)
-     (%peer-send peer-out (rpc-protocol:encode-request "deep" nil :id 1))
-     (%peer-send peer-out (rpc-protocol:encode-request "echo" "alive" :id 2))
-     (let ((answers (%messages-within peer-in 2 20)))
-       (ok (eql rpc-protocol:+internal-error+ (%error-code (find 1 answers :key (lambda (m) (gethash "id" m)))))
-           "-32603 for the exhausted request")
-       (ok (equal "alive" (gethash "result" (find 2 answers :key (lambda (m) (gethash "id" m)))))
-           "the server goes on")))))
+    (with-serving (peer-in peer-out #'%exhausting-handler :dispatch dispatch)
+      (%peer-send peer-out (rpc-protocol:encode-request "deep" nil :id 1))
+      (%peer-send peer-out (rpc-protocol:encode-request "echo" "alive" :id 2))
+      (let ((answers (%messages-within peer-in 2 20)))
+        (ok (eql rpc-protocol:+internal-error+ (%error-code (%answer-to 1 answers)))
+            "-32603 for the exhausted request")
+        (ok (equal "alive" (gethash "result" (%answer-to 2 answers)))
+            "the server goes on")))))
 
 (deftest-parametrize client-answers-stack-exhaustion
     ((dispatch)
@@ -211,12 +202,12 @@ SECONDS; → T when opened."
      (:serial)
      (:concurrent))
   (%unless-ecl-stack-overflow
-   (with-raw-peer (client peer-in peer-out :dispatch dispatch :on-request #'%exhausting-handler)
-     (%peer-send peer-out (rpc-protocol:encode-request "deep" nil :id 1))
-     (%peer-send peer-out (rpc-protocol:encode-request "echo" "alive" :id 2))
-     (let ((answers (%messages-within peer-in 2 20)))
-       (ok (eql rpc-protocol:+internal-error+ (%error-code (find 1 answers :key (lambda (m) (gethash "id" m))))))
-       (ok (equal "alive" (gethash "result" (find 2 answers :key (lambda (m) (gethash "id" m))))))))))
+    (with-raw-peer (client peer-in peer-out :dispatch dispatch :on-request #'%exhausting-handler)
+      (%peer-send peer-out (rpc-protocol:encode-request "deep" nil :id 1))
+      (%peer-send peer-out (rpc-protocol:encode-request "echo" "alive" :id 2))
+      (let ((answers (%messages-within peer-in 2 20)))
+        (ok (eql rpc-protocol:+internal-error+ (%error-code (%answer-to 1 answers))))
+        (ok (equal "alive" (gethash "result" (%answer-to 2 answers))))))))
 
 (defun %slow-init-handler (seen lock)
   "A handler that takes 0.3 s on \"init\" and records each method in the cons SEEN."

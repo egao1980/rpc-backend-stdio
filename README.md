@@ -21,7 +21,7 @@ handlers where `:dispatch` says:
 
 | `:dispatch` | requests | notifications |
 |---|---|---|
-| `:reader` (default, 0.2.0) | on the reader thread; an `rpc-call` from there signals at once (it could never be answered) | reader thread, in order |
+| `:reader` (default, 0.2.0) | on the reader thread; an `rpc-call` on that transport signals at once, since it could never be answered (0.9.0: under `rpc-serve`, from any thread) | reader thread, in order |
 | `:serial` | one dispatcher thread, one at a time, arrival order | same thread, interleaved in arrival order |
 | `:concurrent` | a thread per request, at once | one dispatcher thread, in order |
 
@@ -185,3 +185,30 @@ Catch `rpc-protocol:rpc-timeout` for a missed deadline and
 The stdio conditions `stdio-rpc-timeout` and `stdio-rpc-peer-closed`
 inherit from these types and keep their existing reports and readers.
 Errors returned by the peer still reach `rpc-protocol:rpc-error`.
+
+### 0.9.0
+
+- ABCL: a handler that exhausts the stack is answered -32603 and the server
+  goes on. Before, the thread could be lost (concurrency-protocol 0.4.0
+  `call-with-stack-guard`) (#36).
+- A `:reader` server owns its input: `rpc-call` on its transport, from any
+  thread, signals an `rpc-error` at once (use `:serial` or `:concurrent`), and
+  `stdio-rpc-transport-wait-closed` waits without reading. Before, both started
+  a second reader and later requests were lost (#40).
+- `close-stdio-rpc-transport` after `rpc-serve` returned no longer waits for
+  the thread that served, nor interrupts it. A handler may close its own
+  transport (#41).
+- `rpc-notify` to a peer that is gone signals `stdio-rpc-peer-closed` (an
+  `rpc-transport-error`), as `rpc-call` does; it was a raw `stream-error`. A
+  `:reader` server drops answers it cannot write and returns at EOF (#42).
+- `:serial` / `:concurrent` servers: a response inside a batch reaches the
+  `rpc-call` that waits for it (#43).
+- Log lines through log-protocol (`stack-log`), which writes to standard error
+  by default (#44). They never hold params or the text of a line, but a
+  condition's own text is logged.
+
+| level | line |
+|---|---|
+| error | `rpc handler failed` (method, id, condition) |
+| warn | `rpc line refused` (code), `rpc line not handled`, `rpc read failed`, `rpc answer not written` |
+| debug | an `rpc-error` a handler signals, `rpc response nobody waits for`, `rpc child started` / `ended` (program, pid) |
