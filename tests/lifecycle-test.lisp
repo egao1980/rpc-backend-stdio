@@ -43,3 +43,57 @@
     (ok (%message-within peer-in 5) "waiting took no input")
     (close peer-out)
     (ok (rpc-backend-stdio:stdio-rpc-transport-wait-closed tx :timeout 5))))
+
+;;; #41: close and the thread that reads or handles.
+
+(defun %serve-to-eof (dispatch)
+  "Serve two requests to EOF on this thread. → the transport."
+  (let ((input (format nil "~{~a~%~}"
+                       (list (rpc-protocol:encode-request "echo" 1 :id 1)
+                             (rpc-protocol:encode-request "echo" 2 :id 2)))))
+    (rpc-protocol:rpc-serve
+     #'%echo-handler
+     :transport (rpc-backend-stdio:make-stdio-rpc-transport
+                 :input (make-string-input-stream input)
+                 :output (make-string-output-stream) :dispatch dispatch))))
+
+(deftest-parametrize close-on-the-serving-thread-is-quick
+    ((dispatch) (:reader) (:serial) (:concurrent))
+  (let ((tx (%serve-to-eof dispatch))
+        (start (get-internal-real-time)))
+    (rpc-backend-stdio:close-stdio-rpc-transport tx)
+    (ok (< (%elapsed-since start) 0.5))
+    (ok (typep (%call-outcome "echo" 1 tx) 'rpc-backend-stdio:stdio-rpc-peer-closed))))
+
+(deftest-parametrize close-leaves-the-former-serving-thread-alone
+    ((dispatch) (:serial) (:concurrent))
+  (let* ((served (stack-concurrency:make-semaphore))
+         (transport nil)
+         (thread (stack-concurrency:make-thread
+                  (lambda ()
+                    (setf transport (%serve-to-eof dispatch))
+                    (stack-concurrency:signal-semaphore served)
+                    (handler-case (progn (sleep 2.2) :undisturbed)
+                      (serious-condition (c) (type-of c)))))))
+    (ok (stack-concurrency:wait-on-semaphore served :timeout 10))
+    (let ((start (get-internal-real-time)))
+      (rpc-backend-stdio:close-stdio-rpc-transport transport)
+      (ok (< (%elapsed-since start) 0.5)))
+    (ok (eq :undisturbed (stack-concurrency:join-thread thread :timeout 10)))))
+
+(deftest-parametrize a-handler-may-close-its-transport
+    ((dispatch) (:reader) (:serial) (:concurrent))
+  (let ((client nil) (after nil))
+    (with-raw-peer (tx peer-in peer-out :dispatch dispatch
+                                        :on-request (lambda (m p)
+                                                      (declare (ignore m p))
+                                                      (rpc-backend-stdio:close-stdio-rpc-transport client)
+                                                      (setf after (get-internal-real-time))
+                                                      "done"))
+      (setf client tx)
+      (let ((start (get-internal-real-time)))
+        (%peer-send peer-out (rpc-protocol:encode-request "quit" nil :id 1))
+        (ok (%wait-until (lambda () after)) "the handler runs on after close")
+        (ok (< (%elapsed-since start) 1) "close did not wait for its own thread")
+        (ok (typep (%call-outcome "echo" 1 tx) 'rpc-backend-stdio:stdio-rpc-peer-closed))))))
+

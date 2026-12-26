@@ -1070,11 +1070,16 @@ once the input reached EOF and every handler finished."
           (transport-dispatcher transport)
           (stack-concurrency:make-thread (lambda () (%dispatcher-loop transport output))
                            :name "stdio-rpc dispatcher")))
-  (%reader-loop transport input output)
+  (unwind-protect (%reader-loop transport input output)
+    ;; 0.9.0 (#41): this thread is the caller's again; close must not wait
+    ;; for it or interrupt it.
+    (stack-concurrency:with-lock ((transport-state-lock transport))
+      (setf (transport-reader transport) nil)))
   (stdio-rpc-transport-wait-closed transport)
   (let ((dispatcher (transport-dispatcher transport)))
     (when dispatcher
       (%join-reader dispatcher 5)))
+  (setf (transport-serve-handler transport) nil)
   transport)
 
 (defun %serve-in-order (transport handler input output)
@@ -1155,16 +1160,21 @@ it more than a second."
     (handler-case (process-protocol:wait process :timeout 5)
       (process-protocol:process-timeout-error () nil))))
 
-(defun %join-reader (thread seconds)
-  "Join THREAD when it ends within SECONDS. → T, or NIL while it still runs."
+(defun %join-reader (thread seconds &optional (left-p (constantly nil)))
+  "Join THREAD when it ends within SECONDS. → T, or NIL while it still runs.
+LEFT-P (0.9.0, #41) true: THREAD no longer works for the transport; → T
+without a join."
   (let ((deadline (+ (get-internal-real-time)
                      (round (* seconds internal-time-units-per-second)))))
-    (loop while (and (stack-concurrency:thread-alive-p thread)
-                     (< (get-internal-real-time) deadline))
-          do (sleep 0.01))
-    (unless (stack-concurrency:thread-alive-p thread)
-      (handler-case (stack-concurrency:join-thread thread) (error () nil))
-      t)))
+    (loop
+      (cond ((funcall left-p)
+             (return t))
+            ((not (stack-concurrency:thread-alive-p thread))
+             (handler-case (stack-concurrency:join-thread thread) (error () nil))
+             (return t))
+            ((>= (get-internal-real-time) deadline)
+             (return nil)))
+      (sleep 0.01))))
 
 (defun %close-bounded (stream seconds)
   "Close STREAM on a helper thread and wait for it up to SECONDS. → T when it
@@ -1201,21 +1211,29 @@ GRACE seconds for EOF on the child's stdout once it exited)."
       (when (%close-wakes-reader-p input)
         (%close-quietly input)
         (setf input-closed t))
-      (when reader
-        (unless (%join-reader reader (if process grace 0.5))
-          (when process
-            (warn 'stdio-rpc-pipe-held :process process :seconds grace))
-          ;; Tried once: a close still blocked on its helper thread is not
-          ;; tried again below.
-          (%close-bounded input 1)
-          (setf input-closed t)
-          (unless (%join-reader reader 1)
-            ;; Last resort: a read that close cannot wake (a foreign stream).
-            ;; The reader unwinds to its CATCH, marking the transport closed.
-            (handler-case
-                (stack-concurrency:interrupt-thread reader (lambda () (throw '%stop-reader nil)))
-              (error () nil))
-            (%join-reader reader 1))))
+      ;; 0.9.0 (#41): a handler on the reader thread may close its own
+      ;; transport; the reader then ends after it.
+      (when (and reader (not (eq reader (stack-concurrency:current-thread))))
+        (flet ((left-p () (not (eq reader (transport-reader transport)))))
+          (unless (%join-reader reader (if process grace 0.5) #'left-p)
+            (when process
+              (warn 'stdio-rpc-pipe-held :process process :seconds grace))
+            ;; Tried once: a close still blocked on its helper thread is not
+            ;; tried again below.
+            (%close-bounded input 1)
+            (setf input-closed t)
+            (unless (%join-reader reader 1 #'left-p)
+              ;; Last resort: a read that close cannot wake (a foreign stream).
+              ;; The reader unwinds to its CATCH, marking the transport closed.
+              ;; A serving thread that left meanwhile has no such CATCH.
+              (handler-case
+                  (stack-concurrency:interrupt-thread
+                   reader (lambda ()
+                            (unless (left-p)
+                              (handler-case (throw '%stop-reader nil)
+                                (control-error () nil)))))
+                (error () nil))
+              (%join-reader reader 1 #'left-p)))))
       (unless input-closed
         (%close-bounded input 1)))
     ;; 4. Waiting calls get "peer closed".
@@ -1230,7 +1248,9 @@ GRACE seconds for EOF on the child's stdout once it exited)."
   (flet ((threads ()
            (stack-concurrency:with-lock ((transport-state-lock transport))
              (let ((d (transport-dispatcher transport)))
-               (append (and d (list d)) (copy-list (transport-workers transport)))))))
+               ;; 0.9.0 (#41): not the thread of a handler that closes its own transport
+               (remove (stack-concurrency:current-thread)
+                       (append (and d (list d)) (copy-list (transport-workers transport))))))))
     (let ((deadline (+ (get-internal-real-time) (* 2 internal-time-units-per-second))))
       (loop while (and (some #'stack-concurrency:thread-alive-p (threads))
                        (< (get-internal-real-time) deadline))
