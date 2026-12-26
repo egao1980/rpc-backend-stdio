@@ -518,6 +518,12 @@ message) as a batch item. Only a refused line is decoded a second time."
                nil))
       (t (values kind value code)))))
 
+(defun %call-handler (handler msg)
+  "HANDLER on MSG's method and params. 0.9.0 (#36): under a stack guard, so on
+ABCL too a handler that exhausts the stack signals and its thread goes on."
+  (stack-concurrency:call-with-stack-guard
+   (lambda () (funcall handler (gethash "method" msg) (gethash "params" msg)))))
+
 (defun %answer (handler msg)
   "Call HANDLER on the request or notification MSG. → the wire answer, or NIL
 for a notification. Any SERIOUS-CONDITION (an ERROR, or 0.6.0 a
@@ -527,7 +533,7 @@ code, message and data, anything else is -32603 \"internal error\"."
   (multiple-value-bind (id has-id) (gethash "id" msg)
     (handler-case
         (let ((result (let ((*stdio-rpc-request-id* (and has-id id)))
-                        (funcall handler (gethash "method" msg) (gethash "params" msg)))))
+                        (%call-handler handler msg))))
           (and has-id (rpc-protocol:encode-response result :id id)))
       (serious-condition (c)
         (and has-id (rpc-protocol-json:encode-condition-response c :id id))))))
@@ -639,7 +645,7 @@ batch's answer. A serving transport's RPC-SERVE handler comes first."
            (when handler
              ;; The header: an error in the handler is dropped, reading goes on.
              (handler-case (let ((*stdio-rpc-request-id* nil))
-                             (funcall handler (gethash "method" msg) (gethash "params" msg)))
+                             (%call-handler handler msg))
                (serious-condition () nil)))))
         (:request
          (let ((wire (%answer (or serve-handler

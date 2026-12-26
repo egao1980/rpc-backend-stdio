@@ -7,7 +7,7 @@
                ;; 0.7.0 (#33): classify-request, response-result, encode-condition-response.
                (:version "rpc-protocol-json" "0.2.0")
                "process-protocol"
-               (:version "concurrency-protocol" "0.1.0") "trivial-gray-streams")
+               (:version "concurrency-protocol" "0.4.0") "trivial-gray-streams")
   :properties (:cl-repo (:ci (:with ("dissect"))))
   :serial t
   :pathname "src"

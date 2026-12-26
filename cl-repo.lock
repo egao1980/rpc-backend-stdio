@@ -11,9 +11,10 @@
  (:system "com.inuoe.jzon" :version "1.1.4.4" :index-digest
   "sha256:2a68f6b4d3083cfaed1d36d2d1be6c10ecf6bb683bbe665ebc6edd4301c224b7"
   :registry "https://ghcr.io")
- (:system "concurrency-protocol" :version "0.2.0" :index-digest
-  "sha256:97eb1515baad40e0a985783f08dc602bd6d22c1f4bdbc4c35e19ab983060c522"
-  :registry "https://ghcr.io")
+ (:system "concurrency-protocol" :version "0.4.0" :index-digest
+  "sha256:15df88df04f6b758baab249ff9cd67d22b93b7c42d893ad9eb915821c7e6585a"
+  :registry "https://ghcr.io" :source-digest
+  "sha256:a6a2fb58e11e79786bddb1e4fb2cd016eddf29d9cd1ccf1091b2a17c7975ffb7")
  (:system "dissect" :version "1.0.0" :index-digest
   "sha256:64c43441ed71b129ec7972e9f62279bfdb0c781a1c95441e781be98732ad9c6b"
   :registry "https://ghcr.io" :source-digest
@@ -70,4 +71,4 @@
 ;;; the project files this lock was resolved from
 (:inputs
  (("rpc-backend-stdio.asd"
-   "sha256:6a1b3180c2d9aaa147cafff5d7bfe5059cc894d4b48c0edad97732d5c0e438d2")))
+   "sha256:50c0d1b6b1262c68817ed53087bab4dd5c99a9866c821278c704df12f67412ce")))
