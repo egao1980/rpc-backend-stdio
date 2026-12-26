@@ -878,7 +878,14 @@ other line goes through RPC-PROTOCOL-JSON:CLASSIFY-REQUEST (0.7.0)."
                   (let ((items (%mark-responses value decoded)))
                     (if (transport-serve-handler transport)
                         ;; 0.6.0: a dispatched server answers a batch as one line.
-                        (progn (%dispatch-off-reader transport output :batch items)
+                        ;; 0.9.0 (#43): its responses go to the waiting calls here;
+                        ;; a handler run would drop them.
+                        (let ((rest (loop for item in items
+                                          if (eq :response (first item))
+                                            do (%route-response transport (second item))
+                                          else collect item)))
+                          (when rest
+                            (%dispatch-off-reader transport output :batch rest))
                           nil)
                         (let ((answers (remove nil (mapcar (lambda (item)
                                                              (%route-item transport output item))

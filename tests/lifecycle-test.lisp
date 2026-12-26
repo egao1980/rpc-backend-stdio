@@ -130,3 +130,33 @@
                                                :transport tx)
                      (serious-condition (c) (type-of c)))))
         (ok (= 2 (length seen)) "it read on to EOF")))))
+
+;;; #43: a handler's rpc-call answered inside a batch.
+
+(deftest-parametrize a-response-in-a-batch-reaches-the-waiting-call
+    ((dispatch with-request)
+     (:serial nil)
+     (:serial t)
+     (:concurrent nil)
+     (:concurrent t))
+  (with-served (tx peer-in peer-out
+                   (lambda (method params)
+                     (if (equal method "work")
+                         (rpc-protocol:rpc-call "ask" nil :transport tx :timeout 3)
+                         params))
+                   :dispatch dispatch)
+    (%peer-send peer-out (rpc-protocol:encode-request "work" nil :id "w1"))
+    (let* ((ask (%message-within peer-in 5))
+           (reply (%response (and ask (gethash "id" ask)) "yes")))
+      (ok (equal "ask" (and ask (gethash "method" ask))))
+      (%peer-send peer-out
+                  (format nil "[~a~@[,~a~]]" reply
+                          (and with-request (rpc-protocol:encode-request "echo" "also" :id "e1"))))
+      (let* ((lines (%messages-within peer-in (if with-request 2 1) 5))
+             (single (find-if #'hash-table-p lines))
+             (batch (find-if-not #'hash-table-p lines)))
+        (ok (equal "yes" (and single (gethash "result" single))))
+        (if with-request
+            (ok (equal '("also") (map 'list (lambda (m) (gethash "result" m)) batch))
+                "the rest of the batch is answered as one line")
+            (ok (null batch)))))))
