@@ -97,3 +97,36 @@
         (ok (< (%elapsed-since start) 1) "close did not wait for its own thread")
         (ok (typep (%call-outcome "echo" 1 tx) 'rpc-backend-stdio:stdio-rpc-peer-closed))))))
 
+;;; #42: the peer is gone when a line is written.
+
+(deftest notify-to-a-gone-peer-signals-peer-closed
+  (with-raw-peer (client peer-in peer-out)
+    (close peer-in)
+    (ok (signals (rpc-protocol:rpc-notify "note" nil :transport client)
+                 'rpc-backend-stdio:stdio-rpc-peer-closed))
+    (ok (signals (rpc-protocol:rpc-notify "note" nil :transport client)
+                 'rpc-protocol:rpc-transport-error))))
+
+(deftest notify-on-a-closed-transport-signals-peer-closed
+  (with-raw-peer (client peer-in peer-out)
+    (rpc-backend-stdio:close-stdio-rpc-transport client)
+    (ok (signals (rpc-protocol:rpc-notify "note" nil :transport client)
+                 'rpc-backend-stdio:stdio-rpc-peer-closed))))
+
+(deftest-parametrize serve-with-a-gone-client-ends-at-eof
+    ((dispatch) (:reader) (:serial) (:concurrent))
+  (multiple-value-bind (s-in peer-out) (rpc-backend-stdio:make-stdio-pipe)
+    (multiple-value-bind (peer-in s-out) (rpc-backend-stdio:make-stdio-pipe)
+      (close peer-in)
+      (let ((seen '())
+            (tx (rpc-backend-stdio:make-stdio-rpc-transport
+                 :input s-in :output s-out :dispatch dispatch :max-line-bytes 200)))
+        (%peer-send peer-out (rpc-protocol:encode-request "one" nil :id 1))
+        (%peer-send peer-out (make-string 300 :initial-element #\x))
+        (%peer-send peer-out (rpc-protocol:encode-notification "two" nil))
+        (close peer-out)
+        (ok (eq tx (handler-case
+                       (rpc-protocol:rpc-serve (lambda (m p) (declare (ignore p)) (push m seen))
+                                               :transport tx)
+                     (serious-condition (c) (type-of c)))))
+        (ok (= 2 (length seen)) "it read on to EOF")))))

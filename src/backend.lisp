@@ -985,6 +985,12 @@ TIMEOUT seconds pass. → :DONE, :CLOSED or :TIMEOUT."
                           "while the only reader runs the handlers would deadlock; use :dispatch :serial or :concurrent")
          :code rpc-protocol:+internal-error+))
 
+(defun %send-line (transport output wire)
+  "Write WIRE under the write lock. A peer that went away signals
+STDIO-RPC-PEER-CLOSED (0.9.0, #42: for notifications too)."
+  (handler-case (%write-json-line output wire transport)
+    (stream-error (e) (%peer-closed (princ-to-string e)))))
+
 (defmethod rpc-protocol:backend-rpc-call
     ((transport stdio-rpc-transport) method params &key timeout id)
   (when (eq (stack-concurrency:current-thread) (transport-reader transport))
@@ -1003,9 +1009,7 @@ TIMEOUT seconds pass. → :DONE, :CLOSED or :TIMEOUT."
       (unwind-protect
            (progn
              (%ensure-reader transport in out)
-             (handler-case
-                 (%write-json-line out (rpc-protocol:encode-request method params :id id) transport)
-               (stream-error (e) (%peer-closed (princ-to-string e))))
+             (%send-line transport out (rpc-protocol:encode-request method params :id id))
              (ecase (%await transport cell timeout)
                (:done (rpc-protocol-json:response-result (%cell-message cell)))
                (:closed (%peer-closed))
@@ -1022,7 +1026,7 @@ TIMEOUT seconds pass. → :DONE, :CLOSED or :TIMEOUT."
     ((transport stdio-rpc-transport) method params)
   (multiple-value-bind (in out) (%ensure-io transport)
     (declare (ignore in))
-    (%write-json-line out (rpc-protocol:encode-notification method params) transport)
+    (%send-line transport out (rpc-protocol:encode-notification method params))
     t))
 
 ;;; 0.6.0: the server loop dispatches (#22). RPC-SERVE takes :DISPATCH,
@@ -1098,12 +1102,12 @@ reader on INPUT; at EOF the transport is closed, as a dispatched serve's is."
                (:eof (return))
                (:too-long
                 ;; 0.7.0 (#31)
-                (%write-json-line output (%line-too-long max-bytes) transport)
+                (%write-answer transport output (%line-too-long max-bytes))
                 (unless (%skip-line input) (return)))
                (t
                 (let ((wire (%serve-line handler line truncated)))
                   (when wire
-                    (%write-json-line output wire transport)))))))
+                    (%write-answer transport output wire)))))))
          (%mark-closed transport))
     (stack-concurrency:with-lock ((transport-state-lock transport))
       (setf (transport-serving transport) nil)))
