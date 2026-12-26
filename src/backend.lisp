@@ -302,6 +302,8 @@ answered or CLOSED becomes true; RPC-CALL waits on it.")
                    :documentation "True from a barrier request's dispatch until its answer was written.")
    (held :initform nil :accessor transport-held
          :documentation "(kind . message) pairs read while a barrier ran, oldest first.")
+   (serving :initform nil :accessor transport-serving
+            :documentation "0.9.0 (#40), under STATE-LOCK: true while RPC-SERVE :READER reads INPUT.")
    ;; 0.6.0 (#22; set while RPC-SERVE runs with :SERIAL or :CONCURRENT)
    (serve-handler :initform nil :accessor transport-serve-handler
                   :documentation "RPC-SERVE's HANDLER while a dispatched serve runs, else NIL.")
@@ -917,7 +919,8 @@ the answer is dropped."
   "Start the reader thread on INPUT unless it runs or the transport is closed.
 The handlers then see this thread's io syntax (0.6.2, #26)."
   (stack-concurrency:with-lock ((transport-state-lock transport))
-    (unless (or (transport-reader transport) (transport-closed transport))
+    (unless (or (transport-reader transport) (transport-serving transport)
+                (transport-closed transport))
       (setf (transport-serve-bindings transport)
             (%capture-bindings *inherited-io-syntax*))
       (unless (eq :reader (stdio-rpc-transport-dispatch transport))
@@ -975,19 +978,24 @@ TIMEOUT seconds pass. → :DONE, :CLOSED or :TIMEOUT."
               (stack-concurrency:condition-wait cv lock :timeout remaining))
             (stack-concurrency:condition-wait cv lock))))))
 
+(defun %refuse-call (method)
+  "Signal for an RPC-CALL whose response nobody could read."
+  (error 'rpc-protocol:rpc-error
+         :message (format nil "rpc-call ~s ~a" method
+                          "while the only reader runs the handlers would deadlock; use :dispatch :serial or :concurrent")
+         :code rpc-protocol:+internal-error+))
+
 (defmethod rpc-protocol:backend-rpc-call
     ((transport stdio-rpc-transport) method params &key timeout id)
   (when (eq (stack-concurrency:current-thread) (transport-reader transport))
-    ;; Only the reader could read the response: waiting here never ends.
-    (error 'rpc-protocol:rpc-error
-           :message (format nil "~a ~s ~a" "rpc-call" method
-                            "from a handler on the reader thread would deadlock; make the transport with :dispatch :serial or :concurrent")
-           :code rpc-protocol:+internal-error+))
+    (%refuse-call method))
   (multiple-value-bind (in out) (%ensure-io transport)
     (let ((cell (%make-cell))
           (pending (transport-pending transport)))
       ;; Register before writing: a fast peer must find the cell.
       (stack-concurrency:with-lock ((transport-state-lock transport))
+        (when (transport-serving transport)
+          (%refuse-call method))
         (when (transport-closed transport)
           (%peer-closed))
         (setf id (or id (incf (transport-next-id transport)))
@@ -1041,15 +1049,18 @@ TIMEOUT seconds pass. → :DONE, :CLOSED or :TIMEOUT."
   "Specials whose serving-thread values the handler threads of a dispatched
 RPC-SERVE see (0.6.0), as the :READER loop's handlers do.")
 
+(defun %refuse-client ()
+  (error 'rpc-protocol:rpc-error
+         :message "the transport is a client or already served (something reads its input)"
+         :code rpc-protocol:+internal-error+))
+
 (defun %serve-dispatched (transport handler input output)
   "RPC-SERVE under :SERIAL or :CONCURRENT (0.6.0, #22): this thread reads and
 routes as a client's reader does; handlers run where :DISPATCH says. Returns
 once the input reached EOF and every handler finished."
   (stack-concurrency:with-lock ((transport-state-lock transport))
-    (when (transport-reader transport)
-      (error 'rpc-protocol:rpc-error
-             :message "the transport is a client (its reader thread runs)"
-             :code rpc-protocol:+internal-error+))
+    (when (or (transport-reader transport) (transport-serving transport))
+      (%refuse-client))
     (setf (transport-serve-handler transport) handler
           (transport-serve-bindings transport)
           (%capture-bindings (append *serve-bound-streams* *inherited-io-syntax*))
@@ -1066,6 +1077,33 @@ once the input reached EOF and every handler finished."
       (%join-reader dispatcher 5)))
   transport)
 
+(defun %serve-in-order (transport handler input output)
+  "RPC-SERVE under :READER: this thread reads a line, runs HANDLER and writes
+the answer. 0.9.0 (#40): SERVING is true meanwhile, so nothing starts a second
+reader on INPUT; at EOF the transport is closed, as a dispatched serve's is."
+  (stack-concurrency:with-lock ((transport-state-lock transport))
+    (when (or (transport-reader transport) (transport-serving transport))
+      (%refuse-client))
+    (setf (transport-serving transport) t))
+  (unwind-protect
+       (let ((max-bytes (stdio-rpc-transport-max-line-bytes transport)))
+         (loop
+           (multiple-value-bind (line truncated) (%read-line-bounded input max-bytes)
+             (case line
+               (:eof (return))
+               (:too-long
+                ;; 0.7.0 (#31)
+                (%write-json-line output (%line-too-long max-bytes) transport)
+                (unless (%skip-line input) (return)))
+               (t
+                (let ((wire (%serve-line handler line truncated)))
+                  (when wire
+                    (%write-json-line output wire transport)))))))
+         (%mark-closed transport))
+    (stack-concurrency:with-lock ((transport-state-lock transport))
+      (setf (transport-serving transport) nil)))
+  transport)
+
 (defmethod rpc-protocol:backend-rpc-serve
     ((transport stdio-rpc-transport) handler
      &key (dispatch (stdio-rpc-transport-dispatch transport)))
@@ -1074,28 +1112,13 @@ transport made without :DISPATCH) answers one line at a time on this thread;
 :SERIAL and :CONCURRENT run the handlers off it (see the header)."
   (check-type dispatch (member :reader :serial :concurrent))
   (when (transport-reader transport)
-    (error 'rpc-protocol:rpc-error
-           :message "the transport is a client (its reader thread runs)"
-           :code rpc-protocol:+internal-error+))
+    (%refuse-client))
   (multiple-value-bind (in out) (%ensure-io transport)
-    (unless (eq dispatch :reader)
-      (setf (slot-value transport 'dispatch) dispatch)
-      (return-from rpc-protocol:backend-rpc-serve
-        (%serve-dispatched transport handler in out)))
-    (let ((max-bytes (stdio-rpc-transport-max-line-bytes transport)))
-      (loop
-        (multiple-value-bind (line truncated) (%read-line-bounded in max-bytes)
-          (case line
-            (:eof (return))
-            (:too-long
-             ;; 0.7.0 (#31)
-             (%write-json-line out (%line-too-long max-bytes) transport)
-             (unless (%skip-line in) (return)))
-            (t
-             (let ((wire (%serve-line handler line truncated)))
-               (when wire
-                 (%write-json-line out wire transport)))))))))
-  transport)
+    (cond ((eq dispatch :reader)
+           (%serve-in-order transport handler in out))
+          (t
+           (setf (slot-value transport 'dispatch) dispatch)
+           (%serve-dispatched transport handler in out)))))
 
 ;;; Close.
 

@@ -21,6 +21,7 @@
   :pathname "tests"
   :serial t
   :components ((:file "package")
+               (:file "fixtures")
                (:file "backend-test")
                ;; 0.2.0
                (:file "peer-test")
@@ -40,7 +41,8 @@
                ;; 0.6.2
                (:file "io-syntax-test")
                ;; 0.7.0
-               (:file "limits-test"))
+               (:file "limits-test")
+               (:file "lifecycle-test"))
   :perform (test-op (o c)
              (unless (symbol-call :rove :run c)
                (error "tests failed for ~A" (component-name c)))))
