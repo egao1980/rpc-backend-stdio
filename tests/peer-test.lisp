@@ -151,16 +151,18 @@ to NIL and does not count, #17)."
 (defmacro with-pair ((server client &rest keys) &body body)
   "SERVER serving %PAIR-HANDLER in a thread; CLIENT the other end. Closing the
 client afterwards ends the server's loop."
-  (let ((thread (gensym "THREAD")))
-    `(multiple-value-bind (,server ,client) (rpc-backend-stdio:make-stdio-rpc-pair ,@keys)
-       (let ((,thread (stack-concurrency:make-thread
-                       (lambda ()
-                         (ignore-errors
-                          (rpc-protocol:rpc-serve (%pair-handler ,server) :transport ,server)))
-                       :name "pair-serve")))
-         (unwind-protect (progn ,@body)
-           (rpc-backend-stdio:close-stdio-rpc-transport ,client)
-           (%join ,thread 5))))))
+  (let ((cleanups (gensym)))
+    `(with-fixture (,cleanups cleanups)
+       (multiple-value-bind (,server ,client) (rpc-backend-stdio:make-stdio-rpc-pair ,@keys)
+         (%defer ,cleanups
+                 (stack-concurrency:make-thread
+                  (lambda ()
+                    (ignore-errors
+                      (rpc-protocol:rpc-serve (%pair-handler ,server) :transport ,server)))
+                  :name "pair-serve")
+                 (lambda (thread) (%join thread 5)))
+         (%defer ,cleanups ,client #'rpc-backend-stdio:close-stdio-rpc-transport)
+         ,@body))))
 
 (deftest pair-round-trip
   (with-pair (server client)
@@ -214,14 +216,18 @@ client afterwards ends the server's loop."
 (defmacro with-raw-peer ((client peer-in peer-out &rest keys) &body body)
   "CLIENT: a transport whose output is read from PEER-IN and whose input is
 what is written to PEER-OUT (both pipe ends)."
-  (let ((a-in (gensym)) (a-out (gensym)))
-    `(multiple-value-bind (,a-in ,peer-out) (rpc-backend-stdio:make-stdio-pipe)
-       (multiple-value-bind (,peer-in ,a-out) (rpc-backend-stdio:make-stdio-pipe)
-         (declare (ignorable ,peer-in))
-         (let ((,client (rpc-backend-stdio:make-stdio-rpc-transport :input ,a-in :output ,a-out ,@keys)))
-           (unwind-protect (progn ,@body)
-             (ignore-errors (close ,peer-out))
-             (rpc-backend-stdio:close-stdio-rpc-transport ,client)))))))
+  (let ((a-in (gensym)) (a-out (gensym)) (cleanups (gensym)))
+    `(with-fixture (,cleanups cleanups)
+       (multiple-value-bind (,a-in ,peer-out) (rpc-backend-stdio:make-stdio-pipe)
+         (multiple-value-bind (,peer-in ,a-out) (rpc-backend-stdio:make-stdio-pipe)
+           (declare (ignorable ,peer-in))
+           (let ((,client (%defer ,cleanups
+                                  (rpc-backend-stdio:make-stdio-rpc-transport
+                                   :input ,a-in :output ,a-out ,@keys)
+                                  #'rpc-backend-stdio:close-stdio-rpc-transport)))
+             (declare (ignorable ,client))
+             (%defer ,cleanups ,peer-out #'%close-pipe)
+             ,@body))))))
 
 (defun %peer-send (out line)
   (write-line line out)

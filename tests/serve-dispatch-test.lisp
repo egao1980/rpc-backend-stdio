@@ -6,21 +6,8 @@
 ;;; that serializes fails a test instead of hanging the suite.
 
 (defmacro with-serving ((peer-in peer-out handler &rest keys) &body body)
-  "Run RPC-SERVE HANDLER on a thread over a pipe pair; KEYS go to
-MAKE-STDIO-RPC-TRANSPORT (e.g. :DISPATCH). The peer writes requests to
-PEER-OUT and reads the answers from PEER-IN. → BODY's values; the peer's
-EOF ends the loop."
-  (let ((s-in (gensym)) (s-out (gensym)) (tx (gensym)) (thread (gensym)))
-    `(multiple-value-bind (,s-in ,peer-out) (rpc-backend-stdio:make-stdio-pipe)
-       (multiple-value-bind (,peer-in ,s-out) (rpc-backend-stdio:make-stdio-pipe)
-         (let* ((,tx (rpc-backend-stdio:make-stdio-rpc-transport :input ,s-in :output ,s-out ,@keys))
-                (,thread (stack-concurrency:make-thread (lambda ()
-                                                          (handler-case (rpc-protocol:rpc-serve ,handler :transport ,tx)
-                                                            (serious-condition () :escaped)))
-                                          :name "serve-dispatch-test serve")))
-           (unwind-protect (progn ,@body)
-             (ignore-errors (close ,peer-out))
-             (%join ,thread 10)))))))
+  "WITH-SERVED for a HANDLER that does not need the transport."
+  `(with-served (,(gensym "TX") ,peer-in ,peer-out ,handler ,@keys) ,@body))
 
 (defun %deep (n)
   (declare (optimize (debug 2)) (notinline %deep))

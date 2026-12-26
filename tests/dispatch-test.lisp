@@ -11,19 +11,23 @@
                              (dispatch :serial))
                       &body body)
   "A and B: two client-mode transports over two pipes, each the other's peer."
-  (let ((a-in (gensym)) (a-out (gensym)) (b-in (gensym)) (b-out (gensym)) (d (gensym)))
-    `(let ((,d ,dispatch))
-       (multiple-value-bind (,a-in ,b-out) (rpc-backend-stdio:make-stdio-pipe)
-         (multiple-value-bind (,b-in ,a-out) (rpc-backend-stdio:make-stdio-pipe)
-           (let* ((,a (rpc-backend-stdio:make-stdio-rpc-transport
-                       :input ,a-in :output ,a-out :dispatch ,d
-                       :on-request ,a-request :on-notification ,a-notification))
-                  (,b (rpc-backend-stdio:make-stdio-rpc-transport
-                       :input ,b-in :output ,b-out :dispatch ,d
-                       :on-request ,b-request :on-notification ,b-notification)))
-             (unwind-protect (progn ,@body)
-               (rpc-backend-stdio:close-stdio-rpc-transport ,a)
-               (rpc-backend-stdio:close-stdio-rpc-transport ,b))))))))
+  (let ((a-in (gensym)) (a-out (gensym)) (b-in (gensym)) (b-out (gensym)) (d (gensym))
+        (cleanups (gensym)))
+    `(with-fixture (,cleanups cleanups)
+       (let ((,d ,dispatch))
+         (multiple-value-bind (,a-in ,b-out) (rpc-backend-stdio:make-stdio-pipe)
+           (multiple-value-bind (,b-in ,a-out) (rpc-backend-stdio:make-stdio-pipe)
+             (let* ((,a (%defer ,cleanups
+                                (rpc-backend-stdio:make-stdio-rpc-transport
+                                 :input ,a-in :output ,a-out :dispatch ,d
+                                 :on-request ,a-request :on-notification ,a-notification)
+                                #'rpc-backend-stdio:close-stdio-rpc-transport))
+                    (,b (%defer ,cleanups
+                                (rpc-backend-stdio:make-stdio-rpc-transport
+                                 :input ,b-in :output ,b-out :dispatch ,d
+                                 :on-request ,b-request :on-notification ,b-notification)
+                                #'rpc-backend-stdio:close-stdio-rpc-transport)))
+               ,@body)))))))
 
 (defun %call-outcome (method params transport &key (timeout 10))
   "RPC-CALL → its value, or the RPC-ERROR it signalled."
