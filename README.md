@@ -204,7 +204,7 @@ Errors returned by the peer still reach `rpc-protocol:rpc-error`.
 - `:serial` / `:concurrent` servers: a response inside a batch reaches the
   `rpc-call` that waits for it (#43).
 - Log lines through log-protocol (`stack-log`), which writes to standard error
-  by default (#44). They never hold params or the text of a line, but a
+  by default (#44). Their logger is `RPC-BACKEND-STDIO` (0.9.1, #46). They never hold params or the text of a line, but a
   condition's own text is logged.
 
 | level | line |

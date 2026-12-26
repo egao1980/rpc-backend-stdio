@@ -46,8 +46,8 @@
  (:system "json-protocol" :version "0.15.0" :index-digest
   "sha256:2a1612cd090549ca39d3a5caf875c914924ed51732727a2b4afff4bed7f77c85"
   :registry "https://ghcr.io")
- (:system "log-protocol" :version "0.2.0" :index-digest
-  "sha256:de7dc4820508bf6c76ce296d8ae2bdffc9296a9d1b8828bcce87a6dd71fa6ce1"
+ (:system "log-protocol" :version "0.3.0" :index-digest
+  "sha256:b4688ee60f93ef812d0217829414ffa9c2da0d5c995f05c690fe3f924d963a14"
   :registry "https://ghcr.io")
  (:system "process-backend-uiop" :version "0.6.0" :index-digest
   "sha256:4eb3bcd3b2345a3bc19b34884e0af57f6df8c1072245000257c5455ea116d5a0"
@@ -86,4 +86,4 @@
 ;;; the project files this lock was resolved from
 (:inputs
  (("rpc-backend-stdio.asd"
-   "sha256:11159aa0d68538ab80b7af308cee214efd7d93cb21523ec51a7dd33a37e07a2a")))
+   "sha256:4d802efcd8aba6c6fee24311da1bc0011aa88e1ce017e32ccf8cfc377eea2ea2")))

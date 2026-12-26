@@ -443,11 +443,7 @@ the header. → TRANSPORT."
 (defun %log (level message &rest fields)
   "0.9.0 (#44): one log-protocol line for what nobody else gets to see. FIELDS
 never hold params or the text of a line. A failing log sink stops nothing."
-  (handler-case (apply (ecase level
-                         (:error #'stack-log:log-error)
-                         (:warn #'stack-log:warn)
-                         (:debug #'stack-log:debug))
-                       message fields)
+  (handler-case (stack-log:log-record level "RPC-BACKEND-STDIO" message fields)
     (error () nil)))
 
 (defun %message-fields (msg)

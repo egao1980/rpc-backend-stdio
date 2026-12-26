@@ -298,3 +298,32 @@
     (with-served (tx peer-in peer-out #'%echo-handler)
       (%peer-send peer-out (rpc-protocol:encode-request "boom" nil :id 1))
       (ok (eql rpc-protocol:+internal-error+ (%error-code (%message-within peer-in 5)))))))
+
+(deftest log-lines-name-the-backend-and-stay-off-the-wire
+  ;; #46: the logger is this library, whatever *PACKAGE* is. With no log backend
+  ;; configured the lines go to standard error; standard output is the wire
+  (let* ((wire (make-string-output-stream))
+         (errors (make-string-output-stream))
+         (stack-log:*log-backend* nil)
+         (stack-log:*log-level* :debug)
+         (stack-log:*log-layout* :text)
+         (*standard-output* wire)
+         (*error-output* errors)
+         (*package* (find-package '#:common-lisp-user)))
+    (rpc-protocol:rpc-serve
+     #'%echo-handler
+     :transport (rpc-backend-stdio:make-stdio-rpc-transport
+                 :input (make-string-input-stream
+                         (format nil "~a~%not json~%"
+                                 (rpc-protocol:encode-request "boom" nil :id 1)))))
+    (flet ((lines (stream)
+             (remove "" (uiop:split-string (get-output-stream-string stream)
+                                           :separator '(#\Newline))
+                     :test #'equal)))
+      (let ((logged (lines errors))
+            (sent (lines wire)))
+        (ok (= 2 (length logged)))
+        (ok (search "ERROR RPC-BACKEND-STDIO - " (first logged)))
+        (ok (every (lambda (line) (search " RPC-BACKEND-STDIO - " line)) logged))
+        (ok (= 2 (length sent)) "the two answers and nothing else")
+        (ok (every (lambda (line) (eql 0 (search "{" line))) sent))))))
