@@ -232,6 +232,23 @@
     (ok (= 1 (count "nope" (%records-at records :debug)
                     :key (lambda (r) (%field r :method)) :test #'equal)))))
 
+(deftest-parametrize a-handler-s-error-text-is-not-logged
+    ;; the text of an error can hold the params
+    ((level handler)
+     (:error (lambda (method params) (error "~a of ~a" method params)))
+     (:debug (lambda (method params)
+               (error 'rpc-protocol:rpc-error :code -32000
+                                              :message (format nil "~a of ~a" method params)))))
+  (with-fixture (records log-records)
+    (with-served (tx peer-in peer-out handler)
+      (%peer-send peer-out (rpc-protocol:encode-request "read" "s3cr3t" :id 7))
+      (ok (%message-within peer-in 5) "answered"))
+    (let ((record (find "read" (progn (%wait-until (lambda () (%records-at records level)) :timeout 5)
+                                 (%records-at records level))
+                        :key (lambda (r) (%field r :method)) :test #'equal)))
+      (ok (search "error" (string-downcase (%field record :condition))) "the type")
+      (ng (search "s3cr3t" (prin1-to-string record))))))
+
 (deftest-parametrize refused-lines-leave-a-record-without-their-text
     ((line code)
      ("{s3cret" rpc-protocol:+parse-error+)
