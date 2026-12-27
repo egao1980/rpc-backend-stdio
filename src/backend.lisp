@@ -440,6 +440,9 @@ the header. → TRANSPORT."
   (handler-case (format nil "~a: ~a" (type-of condition) condition)
     (error () (princ-to-string (type-of condition)))))
 
+(defun %condition-type (condition)
+  (princ-to-string (type-of condition)))
+
 (defun %log (level message &rest fields)
   "0.9.0 (#44): one log-protocol line for what nobody else gets to see. FIELDS
 never hold params or the text of a line. A failing log sink stops nothing."
@@ -451,10 +454,11 @@ never hold params or the text of a line. A failing log sink stops nothing."
     (list* :method (gethash "method" msg) (and has-id (list :id id)))))
 
 (defun %log-handler-failure (condition msg)
-  "An RPC-ERROR is an answer the handler chose, so :DEBUG."
+  "An RPC-ERROR is an answer the handler chose, so :DEBUG. Its type and not its text,
+which can hold the params (0.9.2)."
   (apply #'%log (if (typep condition 'rpc-protocol:rpc-error) :debug :error)
          "rpc handler failed"
-         :condition (%condition-text condition) (%message-fields msg)))
+         :condition (%condition-type condition) (%message-fields msg)))
 
 (defun %log-refused (code)
   (%log :warn "rpc line refused" :code code))
@@ -973,7 +977,7 @@ that went away cannot be answered; the answer is dropped."
                       (unless (%skip-line input) (return)))
                      (t (handler-case (%route-line transport output line truncated)
                           (serious-condition (c)
-                            (%log :warn "rpc line not handled" :condition (%condition-text c)))))))))
+                            (%log :warn "rpc line not handled" :condition (%condition-type c)))))))))
            (serious-condition (c)
              ;; A close by the user ends the read this way too.
              (%log (if (transport-closed-by-user transport) :debug :warn)
