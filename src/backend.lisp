@@ -335,6 +335,10 @@ request slot (:MAX-CONCURRENT), oldest first.")
 (defvar *stdio-rpc-request-id* nil
   "The id of the request whose handler runs in this thread, NIL otherwise.")
 
+(defvar *%after-answer* nil
+  "While a request's handler runs: a list whose car is the functions to call once
+the answer was written, newest first (0.10.0). NIL otherwise.")
+
 (defparameter *inherited-io-syntax*
   '(*package* *print-array* *print-base* *print-case* *print-circle*
     *print-escape* *print-gensym* *print-length* *print-level* *print-lines*
@@ -683,6 +687,28 @@ and every later call signals \"peer closed\"."
   (declare (ignore method params))
   (error 'rpc-protocol:rpc-method-not-found))
 
+(defun stdio-rpc-after-answer (function)
+  "0.10.0 (#50): in the handler of a request, have FUNCTION, of no arguments, called
+in this thread once the answer was written, e.g. to send a notification that the
+peer can only place with that answer. Several run in the order they were given; an
+error in one is logged. After the whole line for a request in a batch. Anywhere else
+(a notification's handler, a thread the handler made): at once. → T."
+  (if *%after-answer*
+      (push function (car *%after-answer*))
+      (funcall function))
+  t)
+
+(defun %call-answering (function)
+  "Call FUNCTION, which runs a request's handler and writes the answer, and then
+what the handler gave STDIO-RPC-AFTER-ANSWER."
+  (let ((after (list '())))
+    (let ((*%after-answer* after))
+      (funcall function))
+    (dolist (function (reverse (car after)))
+      (handler-case (funcall function)
+        (serious-condition (c)
+          (%log :error "rpc after-answer function failed" :condition (%condition-type c)))))))
+
 (defun %handle-incoming (transport output kind msg)
   "Run the handler for the incoming notification, request or (0.6.0, a
 server) batch MSG (KIND), in the calling thread, and write a request's or a
@@ -699,18 +725,22 @@ batch's answer. A serving transport's RPC-SERVE handler comes first."
                              (%call-handler handler msg))
                (serious-condition (c) (%log-handler-failure c msg))))))
         (:request
-         (let ((wire (%answer (or serve-handler
-                                  (stdio-rpc-transport-on-request transport)
-                                  #'%no-request-handler)
-                              msg)))
-           (when wire
-             (%write-answer transport output wire msg))))
+         (%call-answering
+          (lambda ()
+            (let ((wire (%answer (or serve-handler
+                                     (stdio-rpc-transport-on-request transport)
+                                     #'%no-request-handler)
+                                 msg)))
+              (when wire
+                (%write-answer transport output wire msg))))))
         (:batch
          ;; 0.6.0: a server's batch is answered as one line, as the :READER loop does.
          ;; 0.7.0: MSG is the classified (KIND VALUE) items.
-         (let ((answers (remove nil (mapcar (lambda (item) (%serve-item serve-handler item)) msg))))
-           (when answers
-             (%write-answer transport output (format nil "[~{~a~^,~}]" answers)))))))))
+         (%call-answering
+          (lambda ()
+            (let ((answers (remove nil (mapcar (lambda (item) (%serve-item serve-handler item)) msg))))
+              (when answers
+                (%write-answer transport output (format nil "[~{~a~^,~}]" answers)))))))))))
 
 ;;; 0.3.0: dispatch off the reader thread.
 
@@ -1028,6 +1058,14 @@ NIL when TIMEOUT seconds passed first."
               (stack-concurrency:condition-wait cv lock :timeout remaining))
             (stack-concurrency:condition-wait cv lock))))))
 
+(defun stdio-rpc-transport-peer-closed-p (transport)
+  "0.10.0 (#50): is the input closed (EOF, a failed read, or TRANSPORT was closed)?
+True also while handlers run, unlike STDIO-RPC-TRANSPORT-WAIT-CLOSED: a handler that
+takes long asks this to learn that nobody waits for its answer. Does not wait, and
+starts no reader."
+  (stack-concurrency:with-lock ((transport-state-lock transport))
+    (and (or (transport-closed transport) (transport-closed-by-user transport)) t)))
+
 (defun %await (transport cell timeout)
   "Wait, under STATE-LOCK, until CELL is answered, the transport closes, or
 TIMEOUT seconds pass. → :DONE, :CLOSED or :TIMEOUT."
@@ -1175,9 +1213,11 @@ reader on INPUT; at EOF the transport is closed, as a dispatched serve's is."
                 (%write-answer transport output (%line-too-long max-bytes))
                 (unless (%skip-line input) (return)))
                (t
-                (let ((wire (%serve-line handler line truncated)))
-                  (when wire
-                    (%write-answer transport output wire)))))))
+                (%call-answering
+                 (lambda ()
+                   (let ((wire (%serve-line handler line truncated)))
+                     (when wire
+                       (%write-answer transport output wire)))))))))
          (%mark-closed transport))
     (stack-concurrency:with-lock ((transport-state-lock transport))
       (setf (transport-serving transport) nil)))

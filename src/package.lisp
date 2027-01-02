@@ -28,4 +28,6 @@
            ;; 0.5.0
            #:start-stdio-rpc-transport
            #:stdio-rpc-transport-max-concurrent
-           #:stdio-rpc-transport-max-line-bytes))
+           #:stdio-rpc-transport-max-line-bytes
+           #:stdio-rpc-transport-peer-closed-p
+           #:stdio-rpc-after-answer))

@@ -213,3 +213,11 @@ Errors returned by the peer still reach `rpc-protocol:rpc-error`.
 | error | `rpc handler failed` (method, id, condition) |
 | warn | `rpc line refused` (code), `rpc line not handled`, `rpc read failed`, `rpc answer not written` |
 | debug | an `rpc-error` a handler signals, `rpc response nobody waits for`, `rpc child started` / `ended` (program, pid) |
+
+### 0.10.0
+
+- `(stdio-rpc-after-answer function)` in a request's handler: FUNCTION runs in
+  that thread once the answer was written, e.g. to send a notification that the
+  peer can only place with the answer. Elsewhere it runs at once (#50).
+- `(stdio-rpc-transport-peer-closed-p transport)`: is the input closed? True also
+  while handlers run, so a long one can stop when nobody waits for it (#50).
